@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -308,6 +309,9 @@ def _should_use_antigravity_cli(
     return _has_antigravity_cli_auth()
 
 
+DEFAULT_HTTP_TIMEOUT_MS = 600_000
+
+
 def _create_direct_genai_client(
     genai_mod: Any,
     types_mod: Any,
@@ -322,7 +326,7 @@ def _create_direct_genai_client(
         return genai_mod.Client(vertexai=True, api_key=api_key, http_options=http_opts)
     dev_http_opts = types_mod.HttpOptions(
         api_version="v1beta",
-        timeout=180_000,
+        timeout=DEFAULT_HTTP_TIMEOUT_MS,
         retry_options=retry_opts,
     )
     return genai_mod.Client(api_key=api_key, http_options=dev_http_opts)
@@ -344,9 +348,9 @@ def _create_genai_client(
         initial_delay=1.0,
         max_delay=8.0,
         exp_base=2.0,
-        http_status_codes=[500, 502, 503, 504],
+        http_status_codes=[500, 502, 503],
     )
-    http_opts = types.HttpOptions(timeout=180_000, retry_options=retry_opts)
+    http_opts = types.HttpOptions(timeout=DEFAULT_HTTP_TIMEOUT_MS, retry_options=retry_opts)
 
     explicit_key = _resolved_explicit_api_key(api_key)
     if explicit_key:
@@ -375,7 +379,7 @@ def _create_genai_client(
         opencode_http_opts = types.HttpOptions(
             base_url=_resolve_opencode_google_base_url(model=model),
             api_version="v1beta",
-            timeout=180_000,
+            timeout=DEFAULT_HTTP_TIMEOUT_MS,
             retry_options=retry_opts,
             headers={
                 "Authorization": f"Bearer {opencode_key}",
@@ -647,6 +651,22 @@ def _parse_retry_delay_seconds(exc: Exception, default: float) -> float:
     return min(max(default, 1.0), 65.0)
 
 
+def _is_deadline_or_timeout_error(exc: Exception) -> bool:
+    """Return True for 504 DEADLINE_EXCEEDED or request timeout failures."""
+    code = getattr(exc, "code", None)
+    status_code = getattr(exc, "status_code", None)
+    if code == 504 or status_code == 504:
+        return True
+    msg = str(exc).upper()
+    return (
+        "504" in msg
+        or "DEADLINE_EXCEEDED" in msg
+        or "GATEWAY TIMEOUT" in msg
+        or "TIMED OUT" in msg
+        or "TIMEOUT" in type(exc).__name__.upper()
+    )
+
+
 def _generate_content_with_retry(
     client: Any,
     *,
@@ -663,6 +683,46 @@ def _generate_content_with_retry(
                 contents=contents,
                 config=config,
             )
+        except Exception as exc:
+            if attempt >= max_retries or not _is_rate_limit_error(exc):
+                raise
+            delay = _parse_retry_delay_seconds(
+                exc,
+                default=15.0 if attempt == 0 else 35.0,
+            )
+            time.sleep(delay)
+    raise RuntimeError("Unreachable retry loop exit")
+
+
+def _generate_text_with_retry(
+    client: Any,
+    *,
+    model: str,
+    contents: str,
+    config: Any,
+    max_retries: int = 2,
+) -> str:
+    """Stream model output when supported to avoid unary 504 timeouts, with 429 backoff."""
+    stream_fn = getattr(client.models, "generate_content_stream", None)
+    if not callable(stream_fn):
+        resp = _generate_content_with_retry(
+            client,
+            model=model,
+            contents=contents,
+            config=config,
+            max_retries=max_retries,
+        )
+        text = getattr(resp, "text", None)
+        return str(text).strip() if text else ""
+
+    for attempt in range(max_retries + 1):
+        try:
+            parts: list[str] = []
+            for chunk in stream_fn(model=model, contents=contents, config=config):
+                chunk_text = getattr(chunk, "text", None)
+                if chunk_text:
+                    parts.append(str(chunk_text))
+            return "".join(parts).strip()
         except Exception as exc:
             if attempt >= max_retries or not _is_rate_limit_error(exc):
                 raise
@@ -961,6 +1021,10 @@ def _prune_guarded_witness_paths(
     ]
 
 
+_FALLBACK_COMPACT_PROMPT_TOKENS = 60_000
+_logger = logging.getLogger(__name__)
+
+
 def generate_vertex_gemini_review(
     report: PRReviewReport | RepoReviewReport,
     diff_text: str = "",
@@ -1001,7 +1065,6 @@ def generate_vertex_gemini_review(
         )
         _prune_guarded_witness_paths(report, candidate_helpers, verdicts)
 
-    prompt = build_review_prompt(report, diff_text, max_prompt_tokens=max_prompt_tokens)
     is_pr = hasattr(report, "changed_functions")
     sys_inst = build_system_instruction(
         "pr" if is_pr else "repo",
@@ -1009,35 +1072,50 @@ def generate_vertex_gemini_review(
         has_native_lowering=_uses_compiler_lowering(report, diff_text),
         include_inline_comment_schema=is_pr,
     )
-    if use_opencode_cli:
-        return _generate_with_opencode_cli(
-            prompt=prompt,
-            system_instruction=sys_inst,
-            model=model,
-        )
-    if use_agy:
-        return _generate_with_antigravity_cli(
-            prompt=prompt,
-            system_instruction=sys_inst,
-            model=model,
+
+    def _invoke_with_budget(token_budget: int | None) -> str:
+        prompt = build_review_prompt(report, diff_text, max_prompt_tokens=token_budget)
+        if use_opencode_cli:
+            return _generate_with_opencode_cli(
+                prompt=prompt,
+                system_instruction=sys_inst,
+                model=model,
+            )
+        if use_agy:
+            return _generate_with_antigravity_cli(
+                prompt=prompt,
+                system_instruction=sys_inst,
+                model=model,
+            )
+        from google.genai import types
+
+        return _generate_text_with_retry(
+            client,
+            model=effective_model,
+            contents=prompt,
+            config=_build_generation_config(
+                types,
+                system_instruction=sys_inst,
+                temperature=0.2,
+                using_opencode=using_opencode,
+                effective_model=effective_model,
+            ),
         )
 
-    from google.genai import types
-
-    response = _generate_content_with_retry(
-        client,
-        model=effective_model,
-        contents=prompt,
-        config=_build_generation_config(
-            types,
-            system_instruction=sys_inst,
-            temperature=0.2,
-            using_opencode=using_opencode,
-            effective_model=effective_model,
-        ),
-    )
-    text = getattr(response, "text", None)
-    return str(text).strip() if text else ""
+    try:
+        return _invoke_with_budget(max_prompt_tokens)
+    except Exception as exc:
+        can_compact_retry = (
+            max_prompt_tokens is None or int(max_prompt_tokens) > _FALLBACK_COMPACT_PROMPT_TOKENS
+        )
+        if can_compact_retry and _is_deadline_or_timeout_error(exc):
+            _logger.warning(
+                "Gemini review timed out (%s); retrying with compact %d-token context.",
+                exc,
+                _FALLBACK_COMPACT_PROMPT_TOKENS,
+            )
+            return _invoke_with_budget(_FALLBACK_COMPACT_PROMPT_TOKENS)
+        raise
 
 
 def generate_pr_reply(
@@ -1099,7 +1177,7 @@ def generate_pr_reply(
         api_key=api_key,
         model=model,
     )
-    response = _generate_content_with_retry(
+    return _generate_text_with_retry(
         client,
         model=effective_model,
         contents=prompt,
@@ -1111,5 +1189,3 @@ def generate_pr_reply(
             effective_model=effective_model,
         ),
     )
-    text = getattr(response, "text", None)
-    return str(text).strip() if text else ""

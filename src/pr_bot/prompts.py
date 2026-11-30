@@ -417,6 +417,12 @@ def build_review_prompt(
         mod_keys = set()
 
     hotspot_sources = getattr(report, "hotspot_sources", []) or []
+    hs_keys: set[tuple[str, str]] = {
+        (str(hs.get("file_path", "")), str(hs.get("symbol_name", "")))
+        for hs in hotspot_sources
+    }
+    hotspot_conns: list[dict[str, Any]] = []
+    seen_hs_conn: set[tuple[str, str]] = set()
     if hotspot_sources:
         hs_items: list[str] = []
         for hs in hotspot_sources:
@@ -438,10 +444,21 @@ def build_review_prompt(
                 not in witness_step_keys
             ]
             if conns and not witness_paths:
-                block = (
-                    f"{block}\n\n**Connected Callers/Callees:**\n"
-                    + "\n".join(_format_connected_block(conns))
+                ref_list = ", ".join(
+                    f"{c['relation']} `{_sanitize_md_inline(c['symbol_name'])}` "
+                    f"(`{_sanitize_md_inline(c['file_path'])}:{int(c.get('line_start', 1))}`)"
+                    for c in conns
                 )
+                block = f"{block}\n\n**Connected Callers/Callees:** {ref_list}"
+                for c in conns:
+                    c_key = (str(c.get("file_path", "")), str(c.get("symbol_name", "")))
+                    if (
+                        c_key not in hs_keys
+                        and c_key not in mod_keys
+                        and c_key not in seen_hs_conn
+                    ):
+                        seen_hs_conn.add(c_key)
+                        hotspot_conns.append(c)
             hs_items.append(block)
         hs_budget = _take_budget(remaining, 0.40, total_budget)
         hs_sec, hs_used = _pack_section_items(
@@ -455,19 +472,26 @@ def build_review_prompt(
                 remaining = max(0, remaining - hs_used)
 
     pr_connected = getattr(report, "connected_sources", []) or []
-    if pr_connected:
-        filtered_conn = [
-            c
-            for c in pr_connected
-            if (str(c.get("file_path", "")), str(c.get("symbol_name", "")))
-            not in witness_step_keys
-            and (str(c.get("file_path", "")), str(c.get("symbol_name", ""))) not in mod_keys
-            and not any(
-                str(c.get("for_symbol", "")) == w_sym
-                for _, w_sym in witness_source_keys
-                if w_sym
-            )
-        ]
+    all_connected = [*pr_connected, *hotspot_conns]
+    if all_connected:
+        seen_conn_keys: set[tuple[str, str]] = set()
+        filtered_conn: list[dict[str, Any]] = []
+        for c in all_connected:
+            c_key = (str(c.get("file_path", "")), str(c.get("symbol_name", "")))
+            if (
+                c_key in seen_conn_keys
+                or c_key in witness_step_keys
+                or c_key in mod_keys
+                or c_key in hs_keys
+                or any(
+                    str(c.get("for_symbol", "")) == w_sym
+                    for _, w_sym in witness_source_keys
+                    if w_sym
+                )
+            ):
+                continue
+            seen_conn_keys.add(c_key)
+            filtered_conn.append(c)
         if filtered_conn:
             conn_budget = _take_budget(remaining, 0.20, total_budget)
             conn_sec, conn_used = _pack_section_items(

@@ -1591,3 +1591,95 @@ def test_ai_inline_comments_extraction_and_reply_with_prior_review(
     reply_text = out_reply.read_text(encoding="utf-8")
     assert "[UNVERIFIED CLAIM: `ghost.py` not in repo]" in reply_text
 
+
+def test_streaming_504_compact_fallback_and_deduplicated_hotspots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repo prompts deduplicate connected_sources; streaming & 504 compact fallback recover."""
+    from google import genai
+
+    from pr_bot.analyzer import RepoReviewReport
+
+    shared_conn = {
+        "relation": "callee",
+        "symbol_name": "shared_leaf",
+        "file_path": "leaf.py",
+        "line_start": 1,
+        "source_text": "def shared_leaf(x: int) -> int:\n    return x + 1\n",
+    }
+    report = RepoReviewReport(
+        repo_path=str(tmp_path),
+        indexed_units=3,
+        degraded_units=0,
+        hotspot_sources=[
+            {
+                "symbol_name": f"hot_{i}",
+                "file_path": f"hot_{i}.py",
+                "line_start": 1,
+                "complexity": 20,
+                "callers": 2,
+                "source_text": f"def hot_{i}(x: int) -> int:\n    return " + ("x + 1\n" * 4000),
+                "connected_sources": [shared_conn],
+            }
+            for i in range(15)
+        ],
+    )
+
+    prompt = build_review_prompt(report)
+    # shared_leaf source code appears ONCE in Connected Callers & Callees, not 15 times
+    assert prompt.count("def shared_leaf(x: int) -> int:") == 1
+    assert "### Connected Callers & Callees (1-Hop CPG Context)" in prompt
+
+    for var in (
+        "VERTEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GCP_PROJECT_ID",
+        "GOOGLE_CLOUD_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+        "ASTRAEA_USE_AGY_CLI",
+        "AGY_BIN",
+        "OPENCODE_API_KEY",
+        "OPENCODE_BASE_URL",
+        "OPENCODE_SESSION_ID",
+        "OPENCODE_BIN",
+        "ASTRAEA_USE_OPENCODE_CLI",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AGY_TOKEN_PATH", str(tmp_path / "missing_acp.json"))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    seen_prompts: list[str] = []
+    client_timeouts: list[Any] = []
+
+    class _StreamModels:
+        def generate_content_stream(self, **kwargs: Any) -> Any:
+            contents = str(kwargs.get("contents", ""))
+            seen_prompts.append(contents)
+            if len(seen_prompts) == 1:
+                raise RuntimeError("504 DEADLINE_EXCEEDED: Deadline expired")
+            return iter(
+                [
+                    type("Chunk", (), {"text": "### Audit\n"})(),
+                    type("Chunk", (), {"text": "Streamed OK"})(),
+                ]
+            )
+
+        def generate_content(self, **kwargs: Any) -> Any:
+            raise AssertionError("Expected generate_content_stream to be preferred")
+
+    class _StreamClient:
+        def __init__(self, **kwargs: Any) -> None:
+            client_timeouts.append(kwargs["http_options"].timeout)
+            self.models = _StreamModels()
+
+    monkeypatch.setattr(genai, "Client", _StreamClient)
+    out = generate_vertex_gemini_review(report)
+    assert out == "### Audit\nStreamed OK"
+    assert client_timeouts == [600_000]
+    assert len(seen_prompts) == 2
+    assert len(seen_prompts[1]) < len(seen_prompts[0])
+
+
