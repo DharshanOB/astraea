@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pr_bot.skill_loader import build_skills_context
+
 if TYPE_CHECKING:
     from pr_bot.analyzer import PRReviewReport, RepoReviewReport
 
@@ -130,7 +132,152 @@ def _has_frappe_context(
             return True
         if getattr(report, "witness_paths", None):
             return True
-    return "frappe." in diff_text or "@frappe." in diff_text or "hooks.py" in diff_text
+    return (
+        "frappe." in diff_text
+        or "@frappe." in diff_text
+        or "hooks.py" in diff_text
+        or bool(
+            re.search(
+                r"^[+\-\s]*(?:import|from)\s+frappe\b",
+                diff_text,
+                flags=re.MULTILINE,
+            )
+        )
+    )
+
+
+def _extract_diff_paths(diff_text: str) -> list[str]:
+    """Extract unique relative target file paths from a unified git diff."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"^diff --git a/\S+ b/([^\s\n]+)", diff_text, flags=re.MULTILINE):
+        rel = match.group(1)
+        if rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return paths
+
+
+def _collect_skill_inputs(
+    report: PRReviewReport | RepoReviewReport | None,
+    diff_text: str = "",
+    extra_paths: list[str] | None = None,
+    extra_text: str = "",
+) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
+    """Gather unique inspected paths, source/diff context, and deterministic categories."""
+    paths: list[str] = []
+    seen_paths: set[str] = set()
+    for candidate in [*(extra_paths or []), *_extract_diff_paths(diff_text)]:
+        if candidate and candidate not in seen_paths:
+            seen_paths.add(candidate)
+            paths.append(candidate)
+
+    context_parts: list[str] = []
+    if diff_text.strip():
+        context_parts.append(diff_text)
+    if extra_text.strip():
+        context_parts.append(extra_text)
+
+    categories: list[str] = []
+    if report is not None:
+        for fn in getattr(report, "changed_functions", []) or []:
+            fpath = str(getattr(fn, "file_path", "") or "")
+            if fpath and fpath not in seen_paths:
+                seen_paths.add(fpath)
+                paths.append(fpath)
+        for src_list in (
+            getattr(report, "modified_sources", []) or [],
+            getattr(report, "hotspot_sources", []) or [],
+        ):
+            for entry in src_list:
+                fpath = str(entry.get("file_path", "") or "")
+                if fpath and fpath not in seen_paths:
+                    seen_paths.add(fpath)
+                    paths.append(fpath)
+                src_text = str(entry.get("source_text", "") or "")
+                if src_text:
+                    context_parts.append(src_text)
+        for item in getattr(report, "permission_inventory", []) or []:
+            fpath = str(item.get("file_path", "") or "")
+            if fpath and fpath not in seen_paths:
+                seen_paths.add(fpath)
+                paths.append(fpath)
+        for finding in getattr(report, "findings", []) or []:
+            fpath = str(getattr(finding, "file_path", "") or "")
+            if fpath and fpath not in seen_paths:
+                seen_paths.add(fpath)
+                paths.append(fpath)
+            cat = str(getattr(finding, "category", "") or "")
+            if cat:
+                categories.append(cat)
+            desc = str(getattr(finding, "description", "") or "")
+            if desc:
+                context_parts.append(desc)
+
+    return tuple(paths), "\n".join(context_parts), tuple(categories)
+
+
+def _append_diff_and_skills(
+    sections: list[str],
+    *,
+    diff_header: str,
+    diff_text: str,
+    max_diff_chars: int | None,
+    remaining: int | None,
+    total_budget: int | None,
+    mode: str,
+    has_frappe: bool,
+    skill_fraction: float,
+    skill_inputs: tuple[tuple[str, ...], str, tuple[str, ...]],
+) -> int | None:
+    """Append prioritized git diff and budget-bounded review skills to prompt sections."""
+    skill_reserve: int | None = None
+    if remaining is not None:
+        skill_reserve = (
+            _take_budget(remaining, skill_fraction, total_budget) if remaining >= 3_000 else 0
+        )
+
+    if diff_text.strip():
+        prioritized_diff = _prioritize_diff_text(diff_text)
+        diff_cap: int | None = max_diff_chars
+        if remaining is not None:
+            rem_cap = max(0, remaining - (skill_reserve or 0) - 200)
+            diff_cap = min(diff_cap, rem_cap) if diff_cap is not None else rem_cap
+        if diff_cap is None:
+            diff_sec = f"{diff_header}\n\n```diff\n{_sanitize_fenced_text(prioritized_diff)}\n```"
+            sections.append(diff_sec)
+        elif diff_cap > 100:
+            truncated_diff = (
+                prioritized_diff[:diff_cap] + "\n...[diff truncated]"
+                if len(prioritized_diff) > diff_cap
+                else prioritized_diff
+            )
+            diff_sec = f"{diff_header}\n\n```diff\n{_sanitize_fenced_text(truncated_diff)}\n```"
+            sections.append(diff_sec)
+            if remaining is not None:
+                remaining = max(0, remaining - len(diff_sec))
+
+    skill_budget: int | None = None
+    if remaining is not None:
+        available = max(0, remaining - 200)
+        skill_budget = min(available, skill_reserve) if skill_reserve else available
+
+    if skill_budget is None or skill_budget >= 600:
+        skill_paths, skill_ctx, skill_cats = skill_inputs
+        skill_sel = build_skills_context(
+            mode,
+            has_frappe=has_frappe,
+            file_paths=skill_paths,
+            code_context=skill_ctx,
+            finding_categories=skill_cats,
+            budget_chars=skill_budget,
+        )
+        if skill_sel.rendered_markdown:
+            sections.append(skill_sel.rendered_markdown)
+            if remaining is not None:
+                remaining = max(0, remaining - len(skill_sel.rendered_markdown))
+
+    return remaining
 
 
 def _uses_compiler_lowering(
@@ -192,6 +339,11 @@ def build_system_instruction(
             "and unsafe calls or memory hazards."
         )
     domain_block = f" {' '.join(domain_rules)}" if domain_rules else ""
+    skills_rule = (
+        " Apply the Active Review Skills & Domain Checklists provided in the prompt as "
+        "inspection and verification criteria while strictly preserving Astraea's report "
+        "format and `file:line` citation discipline."
+    )
 
     if mode == "reply":
         return (
@@ -203,6 +355,7 @@ def build_system_instruction(
             "`suggestion` fenced block when answering an inline comment on a specific line). "
             "Never speculate about uninspected code."
             f"{domain_block}"
+            f"{skills_rule}"
             f"{_UNTRUSTED_DATA_RULE}"
         )
 
@@ -218,6 +371,7 @@ def build_system_instruction(
             "stop at 3 items). Distinguish confirmed bugs from static false positives, and do "
             "NOT speculate about code you have not seen."
             f"{domain_block}"
+            f"{skills_rule}"
             f"{_UNTRUSTED_DATA_RULE}"
         )
 
@@ -243,6 +397,7 @@ def build_system_instruction(
         "citations, and concrete remediation steps or patch guidance. Never speculate about "
         "uninspected code."
         f"{domain_block}"
+        f"{skills_rule}"
         f"{inline_note}"
         f"{_UNTRUSTED_DATA_RULE}"
     )
@@ -546,28 +701,23 @@ def build_review_prompt(
             if remaining is not None:
                 remaining = max(0, remaining - cc_used)
 
-    if diff_text.strip():
-        prioritized_diff = _prioritize_diff_text(diff_text)
-        diff_cap: int | None = max_diff_chars
-        if remaining is not None:
-            rem_cap = max(0, remaining - 200)
-            diff_cap = min(diff_cap, rem_cap) if diff_cap is not None else rem_cap
-        if diff_cap is None:
-            safe_diff = _sanitize_fenced_text(prioritized_diff)
-            sections.append(f"### Unified Git Diff\n\n```diff\n{safe_diff}\n```")
-        elif diff_cap > 100:
-            truncated_diff = (
-                prioritized_diff[:diff_cap] + "\n...[diff truncated]"
-                if len(prioritized_diff) > diff_cap
-                else prioritized_diff
-            )
-            sections.append(
-                f"### Unified Git Diff\n\n```diff\n{_sanitize_fenced_text(truncated_diff)}\n```"
-            )
-
     has_native = _uses_compiler_lowering(report, diff_text)
     has_frappe = _has_frappe_context(report, diff_text)
     is_pr = hasattr(report, "changed_functions")
+
+    remaining = _append_diff_and_skills(
+        sections,
+        diff_header="### Unified Git Diff",
+        diff_text=diff_text,
+        max_diff_chars=max_diff_chars,
+        remaining=remaining,
+        total_budget=total_budget,
+        mode="pr" if is_pr else "repo",
+        has_frappe=has_frappe,
+        skill_fraction=0.18,
+        skill_inputs=_collect_skill_inputs(report, diff_text),
+    )
+
     if is_pr:
         sec_focus = (
             "root cause, exploit/escalation path across witness paths, `allow_guest`, "
@@ -709,22 +859,26 @@ def build_pr_reply_prompt(
                 if remaining is not None:
                     remaining = max(0, remaining - conn_used)
 
-    if diff_text.strip():
-        prioritized_diff = _prioritize_diff_text(diff_text)
-        diff_cap = max(0, remaining - 200) if remaining is not None else None
-        if diff_cap is None:
-            sections.append(
-                f"### Unified PR Diff\n\n```diff\n{_sanitize_fenced_text(prioritized_diff)}\n```"
-            )
-        elif diff_cap > 100:
-            truncated_diff = (
-                prioritized_diff[:diff_cap] + "\n...[diff truncated]"
-                if len(prioritized_diff) > diff_cap
-                else prioritized_diff
-            )
-            sections.append(
-                f"### Unified PR Diff\n\n```diff\n{_sanitize_fenced_text(truncated_diff)}\n```"
-            )
+    reply_has_frappe = _has_frappe_context(
+        report, f"{diff_text}\n{diff_hunk}\n{file_snippet}\n{question}"
+    )
+    _append_diff_and_skills(
+        sections,
+        diff_header="### Unified PR Diff",
+        diff_text=diff_text,
+        max_diff_chars=None,
+        remaining=remaining,
+        total_budget=total_budget,
+        mode="reply",
+        has_frappe=reply_has_frappe,
+        skill_fraction=0.15,
+        skill_inputs=_collect_skill_inputs(
+            report,
+            diff_text,
+            extra_paths=[file_path] if file_path else None,
+            extra_text=f"{question}\n{diff_hunk}\n{file_snippet}",
+        ),
+    )
 
     sections.append(
         "Answer the developer's question directly: explain what was wrong (with exact "

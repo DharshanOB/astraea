@@ -10,6 +10,7 @@ from pr_bot.analyzer import (
     analyze_repository,
     parse_unified_diff,
 )
+from pr_bot.skill_loader import build_skills_context, list_available_skills
 
 __all__ = [
     "FunctionDelta",
@@ -19,5 +20,7 @@ __all__ = [
     "analyze_git_pr",
     "analyze_pr_directories",
     "analyze_repository",
+    "build_skills_context",
+    "list_available_skills",
     "parse_unified_diff",
 ]

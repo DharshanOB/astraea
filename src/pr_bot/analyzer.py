@@ -658,7 +658,17 @@ def _detect_frappe_context(
         ast = unit.ast_chunk
         if Path(ast.file_path).name == "hooks.py":
             return True
-        if "frappe." in ast.source_text or "@frappe." in ast.source_text:
+        if (
+            "frappe." in ast.source_text
+            or "@frappe." in ast.source_text
+            or bool(
+                re.search(
+                    r"^\s*(?:import|from)\s+frappe\b",
+                    ast.source_text,
+                    flags=re.MULTILINE,
+                )
+            )
+        ):
             return True
     for fpath in _iter_repo_files(root, include_dot_github=True):
         if fpath.name == "hooks.py":
