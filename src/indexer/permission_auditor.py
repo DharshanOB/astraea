@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from indexer.ast_chunker import MAX_FILE_BYTES
-from indexer.models import ASTChunkNode, CPGEdgeKind, Language, UnifiedCodeUnit
+from indexer.models import (
+    ASTChunkNode,
+    CPGEdgeKind,
+    Language,
+    UnifiedCodeUnit,
+    compute_content_sha256,
+)
 from indexer.semantic_cpg import SemanticCPGBuilder
 
 _AUDITOR_IGNORED_DIRS: frozenset[str] = frozenset(
@@ -472,20 +478,35 @@ _GUARD_NAME_PREFIXES: tuple[str, ...] = (
     "validate_perm",
     "ensure_auth",
 )
-_AUTH_SIGNAL_TOKENS: tuple[str, ...] = (
-    "has_permission",
-    "only_for",
-    "check_permission",
-    "hmac",
-    "compare_digest",
-    "verify",
-    "signature",
-    "session",
-    "get_roles",
-    "token",
-    "secret",
-    "password",
-    "authorize",
+_ENFORCING_AUTH_CALLS: frozenset[str] = frozenset(
+    {
+        "has_permission",
+        "only_for",
+        "check_permission",
+        "verify_signature",
+        "validate_webhook",
+        "compare_digest",
+        "authorize",
+        "require_auth",
+        "require_login",
+    }
+)
+_AUTH_SIGNAL_TOKENS: frozenset[str] = frozenset(
+    {
+        "has_permission",
+        "only_for",
+        "check_permission",
+        "hmac",
+        "compare_digest",
+        "verify",
+        "signature",
+        "session",
+        "get_roles",
+        "token",
+        "secret",
+        "password",
+        "authorize",
+    }
 )
 _SANITIZER_SIGNAL_TOKENS: tuple[str, ...] = (
     "isinstance",
@@ -500,6 +521,17 @@ _SANITIZER_SIGNAL_TOKENS: tuple[str, ...] = (
     "float",
     "bool",
 )
+
+
+def _call_symbol_tokens(call_name: str) -> set[str]:
+    """Return dotted segments and underscore-split parts for a call expression."""
+    tokens: set[str] = set()
+    for seg in call_name.split("."):
+        if not seg:
+            continue
+        tokens.add(seg)
+        tokens.update(part for part in seg.split("_") if part)
+    return tokens
 
 
 def _strip_docstring(stmts: list[ast.stmt]) -> list[ast.stmt]:
@@ -565,9 +597,12 @@ def _extract_fn_security_signals(
         for s in effective
     )
     top_level_noop = not effective or all(_is_noop_stmt(s) for s in effective)
-    has_auth_call = any(
-        any(tok in c for tok in _AUTH_SIGNAL_TOKENS)
+    has_enforcing_auth_call = any(
+        c in _ENFORCING_AUTH_CALLS or c.rsplit(".", 1)[-1] in _ENFORCING_AUTH_CALLS
         for c in calls
+    )
+    has_auth_call = has_enforcing_auth_call or any(
+        tok in _AUTH_SIGNAL_TOKENS for c in calls for tok in _call_symbol_tokens(c)
     )
     has_in_check = any(
         isinstance(n, ast.Assert)
@@ -584,7 +619,8 @@ def _extract_fn_security_signals(
         "unconditional_true": top_level_true,
         "has_if": has_if or has_compare_predicate,
         "has_rejection": has_raise or has_throw,
-        "has_auth_signal": has_auth_call and (has_if or has_raise or has_throw or bool(returns)),
+        "has_auth_signal": has_enforcing_auth_call
+        or (has_auth_call and (has_if or has_raise or has_throw or has_compare_predicate)),
         "has_sanitizer_signal": has_sanitizer_sig,
     }
 
@@ -597,7 +633,7 @@ def verify_helper_classification_ast(source_text: str, claimed_role: str) -> tup
     try:
         tree = ast.parse(textwrap.dedent(source_text))
     except SyntaxError:
-        return True, ""
+        return False, "Helper source could not be parsed cleanly to substantiate security role."
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     if not fns:
         return False, "No function definition found to substantiate security role."
@@ -1503,6 +1539,17 @@ def _build_bidirectional_witness_path(
     return prefix + suffix
 
 
+def compute_helper_content_hash(chunk: ASTChunkNode, rel_file: str) -> str:
+    """Compute a worktree-independent content hash for Stage-4 helper caching."""
+    return compute_content_sha256(
+        "helper",
+        chunk.language.value,
+        rel_file.replace("\\", "/"),
+        chunk.symbol_name,
+        chunk.source_text,
+    )
+
+
 def _trace_witness_paths(
     guest_units: list[tuple[UnifiedCodeUnit, str, bool]],
     unit_sinks_by_uid: dict[str, list[str]],
@@ -1519,7 +1566,11 @@ def _trace_witness_paths(
     for uri, uid in symbol_to_unit.items():
         u = units_by_uid.get(uid)
         if u is not None:
-            summary = cached_summaries.get(u.ast_chunk.chunk_id)
+            rel_u = _rel_path(u.ast_chunk.file_path, root)
+            helper_hash = compute_helper_content_hash(u.ast_chunk, rel_u)
+            summary = cached_summaries.get(helper_hash) or cached_summaries.get(
+                u.ast_chunk.chunk_id
+            )
             if summary is not None and summary[0] in ("AUTH_GUARD", "SANITIZER"):
                 sanitizer_uris.add(uri)
 
@@ -1573,7 +1624,7 @@ def _trace_witness_paths(
                 branch_conds = (
                     _extract_branch_conditions(step_unit.ast_chunk) if step_unit else []
                 )
-                step_src = step_unit.ast_chunk.source_text[:1500] if step_unit else ""
+                step_src = step_unit.ast_chunk.source_text if step_unit else ""
 
                 if ":" in edge_label:
                     ev_part = edge_label.rsplit(":", 1)[-1]
@@ -1597,17 +1648,18 @@ def _trace_witness_paths(
                         "source_text": step_src,
                     }
                 )
-                if (
-                    step_unit is not None
-                    and step_uri not in (start_uri, sink_uri)
-                    and step_unit.ast_chunk.chunk_id not in cached_summaries
-                ):
-                    candidate_helpers_by_id[step_unit.ast_chunk.chunk_id] = {
-                        "content_hash": step_unit.ast_chunk.chunk_id,
-                        "symbol_name": step_sym,
-                        "file_path": step_file,
-                        "source_text": step_unit.ast_chunk.source_text[:2000],
-                    }
+                if step_unit is not None and step_uri not in (start_uri, sink_uri):
+                    helper_hash = compute_helper_content_hash(step_unit.ast_chunk, step_file)
+                    if (
+                        helper_hash not in cached_summaries
+                        and step_unit.ast_chunk.chunk_id not in cached_summaries
+                    ):
+                        candidate_helpers_by_id[helper_hash] = {
+                            "content_hash": helper_hash,
+                            "symbol_name": step_sym,
+                            "file_path": step_file,
+                            "source_text": step_unit.ast_chunk.source_text,
+                        }
 
             sink_step = step_dicts[-1]
             spine_str = " ".join(labels_for_msg)

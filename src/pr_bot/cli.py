@@ -19,6 +19,7 @@ from pr_bot.analyzer import (
     validate_git_ref,
 )
 from pr_bot.gemini_reviewer import (
+    extract_ai_inline_comments,
     generate_pr_reply,
     generate_vertex_gemini_review,
     has_ai_credentials,
@@ -139,7 +140,7 @@ def _run_reply_mode(args: argparse.Namespace) -> int:
         )
 
     pr_report: PRReviewReport | None = None
-    if not prior_review.strip() and base_ref and head_ref:
+    if base_ref and head_ref:
         try:
             pr_report = analyze_git_pr(
                 repo_path=args.repo,
@@ -259,8 +260,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-prompt-tokens",
         type=int,
-        default=100_000,
-        help="Approximate token budget for Gemini review context (default: 100000).",
+        default=None,
+        help="Optional token budget for Gemini review context (default: unlimited).",
+    )
+    parser.add_argument(
+        "--storage-dir",
+        default=os.environ.get("ASTRAEA_STORAGE_DIR") or None,
+        help="Optional persistent directory for Stage-4 SQLite helper cache.",
     )
     args = parser.parse_args(argv)
 
@@ -279,7 +285,6 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out_baseline).write_text(
                 json.dumps(report.snapshot(), indent=2), encoding="utf-8"
             )
-        inline_comments = []
     else:
         base_ref = validate_git_ref(args.base)
         head_ref = validate_git_ref(args.head)
@@ -289,7 +294,6 @@ def main(argv: list[str] | None = None) -> int:
             head_ref=head_ref,
             compile_commands_path=args.compile_commands,
         )
-        inline_comments = report.to_github_review_comments()
         repo_root = Path(args.repo).resolve()
         effective_base = resolve_merge_base(repo_root, base_ref, head_ref)
         diff_proc = subprocess.run(
@@ -311,21 +315,32 @@ def main(argv: list[str] | None = None) -> int:
 
     deterministic_md = report.to_markdown()
     markdown = deterministic_md
+    inline_comments: list[dict[str, object]] = (
+        report.to_github_review_comments() if isinstance(report, PRReviewReport) else []
+    )
     gemini_md = (
         f"# Gemini Detailed Code Review ({args.gemini_model})\n\n"
         "> **Note:** AI review unavailable "
         "(no Gemini, OpenCode, Antigravity/ADC, or Vertex credentials configured).\n"
     )
     if has_ai_credentials(vertex_project=args.vertex_project):
+        cache_store = None
+        if args.storage_dir:
+            from storage.hybrid_store import HybridCodeStore
+
+            cache_store = HybridCodeStore(storage_dir=args.storage_dir)
         try:
-            ai_review = generate_vertex_gemini_review(
-                report=report,
-                diff_text=diff_text,
-                project=args.vertex_project,
-                location=args.vertex_location,
-                model=args.gemini_model,
-                max_prompt_tokens=args.max_prompt_tokens,
-            )
+            review_kwargs: dict[str, object] = {
+                "report": report,
+                "diff_text": diff_text,
+                "project": args.vertex_project,
+                "location": args.vertex_location,
+                "model": args.gemini_model,
+                "max_prompt_tokens": args.max_prompt_tokens,
+            }
+            if cache_store is not None:
+                review_kwargs["store"] = cache_store
+            ai_review = generate_vertex_gemini_review(**review_kwargs)  # type: ignore[arg-type]
         except Exception as exc:
             logger.warning(
                 "Gemini review generation failed (%s); writing deterministic report", exc
@@ -342,8 +357,20 @@ def main(argv: list[str] | None = None) -> int:
             markdown = f"{markdown}\n{note}"
             gemini_md = f"# Gemini Detailed Code Review ({args.gemini_model})\n\n{note}"
         else:
+            inline_comments = (
+                report.to_github_review_comments() if isinstance(report, PRReviewReport) else []
+            )
             if ai_review:
-                verified_review, _ = verify_review_claims(ai_review, report)
+                cleaned_review = ai_review
+                if isinstance(report, PRReviewReport):
+                    cleaned_review, ai_inline = extract_ai_inline_comments(ai_review, report)
+                    seen_loc = {(c["path"], c["line"]) for c in inline_comments}
+                    for item in ai_inline:
+                        loc = (item["path"], item["line"])
+                        if loc not in seen_loc:
+                            seen_loc.add(loc)
+                            inline_comments.append(item)
+                verified_review, _ = verify_review_claims(cleaned_review, report)
                 deterministic_md = report.to_markdown()
                 gemini_md = (
                     f"# Gemini Detailed Code Review ({args.gemini_model})\n\n"
@@ -353,6 +380,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"### Gemini Review ({args.gemini_model})\n\n"
                     f"{verified_review}\n\n---\n\n{deterministic_md}"
                 )
+        finally:
+            if cache_store is not None:
+                cache_store.close()
 
     Path(args.out_md).write_text(markdown, encoding="utf-8")
     if args.out_deterministic_md:

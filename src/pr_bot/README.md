@@ -4,8 +4,10 @@
 
 ## Components
 
-- `analyzer.py`: Implements `analyze_pr_directories`, `analyze_git_pr`, and `analyze_repository`. Collects AST complexity, CPG blast radius, clustered clones, LLVM IR / Python bytecode lowering, top hotspot sources, and bounded 1-hop CPG caller/callee context.
-- `gemini_reviewer.py`: Builds grounded prompts (`build_review_prompt`, `build_pr_reply_prompt`), runs single-call batched Stage-4 helper classification (`classify_custom_guard_helpers`), and calls Gemini Developer API / OpenCode Console / Vertex AI / `agy` CLI with `retryDelay`-aware `429` backoff (`generate_vertex_gemini_review`, `generate_pr_reply`).
+- `analyzer.py`: Implements `analyze_pr_directories`, `analyze_git_pr`, and `analyze_repository`. Collects AST complexity, CPG blast radius, clustered clones, LLVM IR / Python bytecode lowering, full modified/hotspot sources, repo file ground truth, and 1-hop CPG caller/callee context.
+- `prompts.py`: Builds domain-aware system instructions (`build_system_instruction`) and full-context (unlimited by default) line-numbered prompts (`build_review_prompt`, `build_pr_reply_prompt`) with prioritized diffs.
+- `claim_verifier.py`: Extracts and diff-validates AI inline review comments (`extract_ai_inline_comments`) and runs the negation/remediation-aware claim gate (`verify_review_claims`).
+- `gemini_reviewer.py`: Runs batched Stage-4 helper classification (`classify_custom_guard_helpers`) and calls Gemini Developer API / OpenCode Console / Vertex AI / `agy` CLI with `retryDelay`-aware `429` backoff (`generate_vertex_gemini_review`, `generate_pr_reply`).
 - `cli.py`: CLI entrypoint (`astraea-review`).
 
 ## GitHub Actions Setup

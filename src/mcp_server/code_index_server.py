@@ -32,7 +32,13 @@ from indexer.models import (
     LLVMIRGraph,
     UnifiedCodeUnit,
 )
-from indexer.permission_auditor import audit_repository_permissions_and_security
+from indexer.permission_auditor import (
+    _rel_path as _auditor_rel_path,
+)
+from indexer.permission_auditor import (
+    audit_repository_permissions_and_security,
+    compute_helper_content_hash,
+)
 from indexer.python_bytecode import lower_python_file
 from indexer.semantic_cpg import SemanticCPGBuilder
 from storage.hybrid_store import HybridCodeStore
@@ -924,9 +930,13 @@ def audit_permissions(repo_path: str) -> dict[str, Any]:
             try:
                 if Path(unit.ast_chunk.file_path).resolve().is_relative_to(target):
                     scoped_units.append(unit)
-                    summary = pipe.store.get_symbol_summary(unit.ast_chunk.chunk_id)
+                    rel_u = _auditor_rel_path(unit.ast_chunk.file_path, target)
+                    h_hash = compute_helper_content_hash(unit.ast_chunk, rel_u)
+                    summary = pipe.store.get_symbol_summary(h_hash) or (
+                        pipe.store.get_symbol_summary(unit.ast_chunk.chunk_id)
+                    )
                     if summary is not None:
-                        cached_summaries[unit.ast_chunk.chunk_id] = summary
+                        cached_summaries[h_hash] = summary
             except OSError:
                 continue
         audit_res = audit_repository_permissions_and_security(

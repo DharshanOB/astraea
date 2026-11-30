@@ -14,7 +14,13 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from indexer.models import ASTChunkNode, CPGEdgeKind, IRStatus, Language, UnifiedCodeUnit
-from indexer.permission_auditor import audit_repository_permissions_and_security
+from indexer.permission_auditor import (
+    _iter_repo_files,
+    audit_repository_permissions_and_security,
+)
+from indexer.permission_auditor import (
+    _rel_path as _auditor_rel_path,
+)
 from mcp_server.code_index_server import CodeIndexPipeline
 from storage.hybrid_store import compute_wl_ir_vector, cosine_similarity
 
@@ -49,10 +55,10 @@ def _collect_connected_sources(
     pipe: CodeIndexPipeline,
     unit: UnifiedCodeUnit,
     root: Path,
-    max_neighbors: int = 4,
-    max_chars: int = 1200,
+    max_neighbors: int | None = None,
+    max_chars: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect 1-hop caller and callee source snippets for a code unit within a char budget."""
+    """Collect 1-hop caller and callee source snippets for a code unit."""
     if unit.scip_symbol is None:
         return []
     self_uri = unit.scip_symbol.symbol_uri
@@ -81,16 +87,17 @@ def _collect_connected_sources(
             continue
         seen_uids.add(uid)
         n_ast = neighbor.ast_chunk
+        src_snippet = n_ast.source_text if max_chars is None else n_ast.source_text[:max_chars]
         connected.append(
             {
                 "relation": relation,
                 "symbol_name": n_ast.symbol_name or "<anonymous>",
                 "file_path": _rel_path(n_ast.file_path, root),
                 "line_start": n_ast.line_start,
-                "source_text": n_ast.source_text[:max_chars],
+                "source_text": src_snippet,
             }
         )
-        if len(connected) >= max_neighbors:
+        if max_neighbors is not None and len(connected) >= max_neighbors:
             break
     return connected
 
@@ -277,12 +284,16 @@ class PRReviewReport(BaseModel):
 
     base_ref: str = "base"
     head_ref: str = "head"
+    has_native_lowering: bool = False
+    has_frappe_context: bool = False
     changed_functions: list[FunctionDelta] = Field(default_factory=list)
+    modified_sources: list[dict[str, Any]] = Field(default_factory=list)
     connected_sources: list[dict[str, Any]] = Field(default_factory=list)
     permission_inventory: list[dict[str, Any]] = Field(default_factory=list)
     witness_paths: list[dict[str, Any]] = Field(default_factory=list)
     candidate_helpers: list[dict[str, Any]] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
+    changed_hunks: dict[str, list[tuple[int, int]]] = Field(default_factory=dict, exclude=True)
     indexed_file_lines: dict[str, int] = Field(default_factory=dict, exclude=True)
     indexed_symbols: set[str] = Field(default_factory=set, exclude=True)
 
@@ -369,6 +380,7 @@ class RepoReviewReport(BaseModel):
     indexed_units: int
     degraded_units: int
     has_native_lowering: bool = False
+    has_frappe_context: bool = False
     degraded_details: list[dict[str, str]] = Field(default_factory=list)
     hotspots: list[dict[str, Any]] = Field(default_factory=list)
     hotspot_sources: list[dict[str, Any]] = Field(default_factory=list)
@@ -461,7 +473,7 @@ class RepoReviewReport(BaseModel):
 
         if self.clone_clusters:
             lines.extend(["### Semantic / IR Clone Clusters", ""])
-            for cl in self.clone_clusters:
+            for cl in self.clone_clusters[:20]:
                 members = ", ".join(f"`{_sanitize_md_inline(m)}`" for m in cl["members"])
                 lines.append(
                     f"- **Cluster ({len(cl['members'])} members, "
@@ -471,7 +483,7 @@ class RepoReviewReport(BaseModel):
             lines.append("")
         elif self.clone_pairs:
             lines.extend(["### Semantic / IR Clone Pairs", ""])
-            for c in self.clone_pairs:
+            for c in self.clone_pairs[:30]:
                 safe_src = _sanitize_md_inline(c["source"])
                 safe_dst = _sanitize_md_inline(c["target"])
                 lines.append(f"- `{safe_src}` ↔ `{safe_dst}` (similarity={c['similarity']:.3f})")
@@ -584,12 +596,83 @@ def _index_units_by_key(
     return mapping
 
 
+_NON_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".o",
+        ".a",
+        ".so",
+        ".dylib",
+        ".dll",
+        ".exe",
+        ".bin",
+        ".pyc",
+        ".pyo",
+        ".sqlite",
+        ".db",
+        ".woff",
+        ".woff2",
+        ".ttf",
+    }
+)
+_FRAPPE_INVENTORY_SCOPES: tuple[str, ...] = ("DocType", "Python Endpoint (Guest)")
+_FRAPPE_FINDING_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "GUEST_PERMISSION",
+        "GUEST_PRIVILEGE_ESCALATION",
+        "PERMISSION_BYPASS",
+        "PERMISSION_HOOK",
+    }
+)
+
+
+def _detect_frappe_context(
+    pipe: CodeIndexPipeline,
+    root: Path,
+    inventory: list[dict[str, Any]],
+    findings: list[ReviewFinding],
+    extra_files: list[str] | None = None,
+) -> bool:
+    """Return True if repository units, audit outputs, or files use Frappe patterns."""
+    if any(
+        any(str(item.get("role_or_scope", "")).startswith(p) for p in _FRAPPE_INVENTORY_SCOPES)
+        for item in inventory
+    ):
+        return True
+    if any(f.category in _FRAPPE_FINDING_CATEGORIES for f in findings):
+        return True
+    if any(Path(fp).name == "hooks.py" for fp in (extra_files or ())):
+        return True
+    for unit in pipe.store.units.values():
+        ast = unit.ast_chunk
+        if Path(ast.file_path).name == "hooks.py":
+            return True
+        if "frappe." in ast.source_text or "@frappe." in ast.source_text:
+            return True
+    for fpath in _iter_repo_files(root, include_dot_github=True):
+        if fpath.name == "hooks.py":
+            return True
+    return False
+
+
 def _collect_ground_truth(
     pipe: CodeIndexPipeline,
     root: Path,
     extra_items: list[dict[str, Any]] | None = None,
+    extra_files: list[str] | None = None,
 ) -> tuple[dict[str, int], set[str]]:
-    """Build exact file-line bounds and symbol names from indexed pipeline + audit items."""
+    """Build exact file-line bounds and symbol names across repo files, units, and audit items."""
     file_lines: dict[str, int] = {}
     symbols: set[str] = set()
     abs_seen: dict[str, Path] = {}
@@ -601,6 +684,18 @@ def _collect_ground_truth(
         file_lines[rel] = max(file_lines.get(rel, 1), ast.line_end)
         if ast.symbol_name:
             symbols.add(ast.symbol_name)
+
+    for fpath in _iter_repo_files(root, include_dot_github=True):
+        if fpath.suffix.lower() in _NON_TEXT_EXTENSIONS:
+            continue
+        rel = _auditor_rel_path(fpath, root)
+        abs_seen.setdefault(rel, fpath)
+
+    for rel in extra_files or ():
+        if rel:
+            cand = (root / rel).resolve()
+            if cand.is_file():
+                abs_seen.setdefault(rel, cand)
 
     for item in extra_items or ():
         rel = str(item.get("file_path", ""))
@@ -615,6 +710,8 @@ def _collect_ground_truth(
             symbols.add(sym)
 
     for rel, fpath in abs_seen.items():
+        if fpath.suffix.lower() in _NON_TEXT_EXTENSIONS:
+            continue
         try:
             n_lines = len(fpath.read_text(encoding="utf-8", errors="ignore").splitlines())
             if n_lines > 0:
@@ -739,9 +836,11 @@ def analyze_pr_directories(
     head_units = _index_units_by_key(head_pipe, head_dir)
 
     deltas: list[FunctionDelta] = []
+    modified_sources: list[dict[str, Any]] = []
     findings: list[ReviewFinding] = []
     pr_connected: list[dict[str, Any]] = []
     seen_pr_conn: set[tuple[str, str]] = set()
+    has_native_lowering = False
 
     for (rel_file, scope_hdr, sym_key), head_unit in sorted(head_units.items()):
         hunks = changed_hunks.get(rel_file)
@@ -756,6 +855,12 @@ def analyze_pr_directories(
         base_unit = base_units.get((rel_file, scope_hdr, sym_key))
         c_before = base_unit.ast_chunk.cyclomatic_complexity if base_unit else None
         c_after = ast.cyclomatic_complexity
+
+        if ast.language in (Language.C, Language.CPP, Language.RUST) and (
+            head_unit.ir_status == IRStatus.OK
+            or (base_unit is not None and base_unit.ir_status == IRStatus.OK)
+        ):
+            has_native_lowering = True
 
         ir_sim, nfc_verified = _compute_function_ir_equivalence(base_unit, head_unit)
 
@@ -865,14 +970,24 @@ def analyze_pr_directories(
                 )
             )
 
-        if len(pr_connected) < 8:
-            for conn in _collect_connected_sources(head_pipe, head_unit, head_dir, max_neighbors=3):
-                key = (str(conn["file_path"]), str(conn["symbol_name"]))
-                if key not in seen_pr_conn:
-                    seen_pr_conn.add(key)
-                    pr_connected.append(conn)
-                    if len(pr_connected) >= 8:
-                        break
+        fn_connected = _collect_connected_sources(head_pipe, head_unit, head_dir)
+        modified_sources.append(
+            {
+                "symbol_name": sym_name,
+                "file_path": rel_file,
+                "line_start": ast.line_start,
+                "line_end": ast.line_end,
+                "complexity": c_after,
+                "nfc_verified": nfc_verified,
+                "source_text": ast.source_text,
+                "connected_sources": fn_connected,
+            }
+        )
+        for conn in fn_connected:
+            key = (str(conn["file_path"]), str(conn["symbol_name"]))
+            if key not in seen_pr_conn:
+                seen_pr_conn.add(key)
+                pr_connected.append({**conn, "for_symbol": sym_name})
 
     findings.extend(
         _collect_deleted_function_blast_findings(
@@ -922,20 +1037,44 @@ def analyze_pr_directories(
     pr_witness_paths = [
         wp for wp in head_perm_res.witness_paths if _wp_sig(wp) not in base_wp_sigs
     ]
+    pr_helper_keys = {
+        (str(step.get("file_path", "")), str(step.get("symbol_name", "")))
+        for wp in pr_witness_paths
+        for step in (wp.get("steps") or [])[1:-1]
+    }
+    pr_candidate_helpers = [
+        h
+        for h in head_perm_res.candidate_helpers
+        if (str(h.get("file_path", "")), str(h.get("symbol_name", ""))) in pr_helper_keys
+    ]
 
     indexed_file_lines, indexed_symbols = _collect_ground_truth(
-        head_pipe, head_dir, pr_perm_inv + [f.model_dump() for f in findings]
+        head_pipe,
+        head_dir,
+        pr_perm_inv + [f.model_dump() for f in findings],
+        extra_files=list(changed_hunks.keys()),
+    )
+    has_frappe_context = _detect_frappe_context(
+        head_pipe,
+        head_dir,
+        pr_perm_inv,
+        findings,
+        extra_files=list(changed_hunks.keys()),
     )
 
     return PRReviewReport(
         base_ref=base_ref,
         head_ref=head_ref,
+        has_native_lowering=has_native_lowering,
+        has_frappe_context=has_frappe_context,
         changed_functions=deltas,
-        connected_sources=pr_connected[:8],
+        modified_sources=modified_sources,
+        connected_sources=pr_connected,
         permission_inventory=pr_perm_inv,
         witness_paths=pr_witness_paths,
-        candidate_helpers=head_perm_res.candidate_helpers,
+        candidate_helpers=pr_candidate_helpers,
         findings=findings,
+        changed_hunks=changed_hunks,
         indexed_file_lines=indexed_file_lines,
         indexed_symbols=indexed_symbols,
     )
@@ -1287,17 +1426,18 @@ def analyze_repository(
             "line_start": h["line_start"],
             "complexity": h["complexity"],
             "callers": h["callers"],
-            "source_text": str(h["source_text"])[:8000],
-            "connected_sources": _collect_connected_sources(
-                pipe, h["unit"], root, max_neighbors=3, max_chars=1500
-            ),
+            "source_text": str(h["source_text"]),
+            "connected_sources": _collect_connected_sources(pipe, h["unit"], root),
         }
-        for h in hotspot_candidates[:20]
+        for h in hotspot_candidates
     ]
     delta_summary = _compute_baseline_delta(hotspots, baseline_path)
 
     indexed_file_lines, indexed_symbols = _collect_ground_truth(
         pipe, root, perm_res.inventory + perm_res.findings
+    )
+    has_frappe_context = _detect_frappe_context(
+        pipe, root, perm_res.inventory, findings
     )
 
     return RepoReviewReport(
@@ -1305,11 +1445,12 @@ def analyze_repository(
         indexed_units=int(summary.get("indexed_units", 0)),
         degraded_units=int(summary.get("degraded_units", 0)),
         has_native_lowering=has_native_lowering,
+        has_frappe_context=has_frappe_context,
         degraded_details=degraded_details,
-        hotspots=hotspots[:25],
+        hotspots=hotspots,
         hotspot_sources=hotspot_sources,
-        clone_pairs=clone_pairs[:30],
-        clone_clusters=clone_clusters[:20],
+        clone_pairs=clone_pairs,
+        clone_clusters=clone_clusters,
         permission_inventory=perm_res.inventory,
         witness_paths=perm_res.witness_paths,
         candidate_helpers=perm_res.candidate_helpers,

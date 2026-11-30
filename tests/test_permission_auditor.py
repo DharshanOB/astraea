@@ -620,3 +620,247 @@ def test_generate_gemini_review_invokes_stage4_helper_classifier(
     assert report.witness_paths == []
     assert "Unsanitized Source-to-Sink Witness Paths" not in prompts_seen[-1]
 
+
+def test_stage4_multibatch_same_name_collision_and_cli_pruned_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage 4 loops >15 helpers, avoids same-name collision, and drops pruned inline comments."""
+    import subprocess
+
+    from google import genai
+
+    from indexer.permission_auditor import verify_helper_classification_ast
+
+    # 1. AST verifier: SyntaxError rejects, substring-only session getter rejects, only_for passes
+    ok_bad, _ = verify_helper_classification_ast("def broken(:\n", "AUTH_GUARD")
+    assert ok_bad is False
+    ok_sub, _ = verify_helper_classification_ast(
+        "def verify_sess(u):\n    return format_session_key(u)\n", "AUTH_GUARD"
+    )
+    assert ok_sub is False
+    ok_enf, _ = verify_helper_classification_ast(
+        "def require_admin() -> None:\n    frappe.only_for('System Manager')\n", "AUTH_GUARD"
+    )
+    assert ok_enf is True
+
+    # 2. Batching >15 helpers processes all batches rather than dropping >15
+    batch_calls = {"n": 0}
+
+    class _BatchModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            batch_calls["n"] += 1
+            return type(
+                "Resp",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            f"h{i}": {"role": "AUTH_GUARD", "rationale": "checks token"}
+                            for i in range(18)
+                        }
+                    )
+                },
+            )()
+
+    class _BatchClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.models = _BatchModels()
+
+    monkeypatch.setattr(genai, "Client", _BatchClient)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    helpers = [
+        {
+            "content_hash": f"h{i}",
+            "symbol_name": f"guard_{i}",
+            "source_text": (
+                f"def guard_{i}(tok: str) -> None:\n"
+                "    if not tok:\n"
+                "        raise PermissionError('missing')\n"
+            ),
+        }
+        for i in range(18)
+    ]
+    verdicts = classify_custom_guard_helpers(helpers)
+    assert batch_calls["n"] == 2
+    assert len(verdicts) == 18
+
+    # 3. Same-name helper in two files + CLI PR mode removes pruned path from inline JSON & caches
+    repo = tmp_path / "repo"
+    app = repo / "shop"
+    app.mkdir(parents=True)
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    _git("init", "-b", "main")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test User")
+    (app / "db_ops.py").write_text(
+        "def force_write(name: str) -> None:\n"
+        "    frappe.db.set_value('Order', name, 'status', 'Paid')\n",
+        encoding="utf-8",
+    )
+    (app / "real_auth.py").write_text("pass\n", encoding="utf-8")
+    (app / "noop_auth.py").write_text("pass\n", encoding="utf-8")
+    (app / "api.py").write_text("pass\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "init")
+
+    (app / "real_auth.py").write_text(
+        "from shop.db_ops import force_write\n\n"
+        "def gate_req(payload: str, name: str) -> None:\n"
+        "    if not payload:\n"
+        "        raise ValueError('bad')\n"
+        "    return force_write(name)\n",
+        encoding="utf-8",
+    )
+    (app / "noop_auth.py").write_text(
+        "from shop.db_ops import force_write\n\n"
+        "def gate_req(payload: str, name: str) -> None:\n"
+        "    return force_write(name)\n",
+        encoding="utf-8",
+    )
+    (app / "api.py").write_text(
+        "from shop import noop_auth, real_auth\n\n"
+        "@frappe.whitelist(allow_guest=True)\n"
+        "def safe_ep(payload: str, name: str) -> None:\n"
+        "    return real_auth.gate_req(payload, name)\n\n"
+        "@frappe.whitelist(allow_guest=True)\n"
+        "def unsafe_ep(payload: str, name: str) -> None:\n"
+        "    return noop_auth.gate_req(payload, name)\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "add endpoints")
+
+    pr_rep = analyze_repository(repo)
+    assert len(pr_rep.candidate_helpers) == 2
+    # Map real_auth.py::gate_req -> AUTH_GUARD and noop_auth.py::gate_req -> NEUTRAL
+    classifier_calls = {"n": 0}
+
+    class _CollisionModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            contents = str(kwargs.get("contents", ""))
+            if "Classify Python/Frappe helper" in contents:
+                classifier_calls["n"] += 1
+                res = {}
+                for h in pr_rep.candidate_helpers:
+                    role = "AUTH_GUARD" if "real_auth.py" in h["file_path"] else "NEUTRAL"
+                    res[h["content_hash"]] = {"role": role, "rationale": "checked"}
+                return type("Resp", (), {"text": json.dumps(res)})()
+            return type(
+                "Resp",
+                (),
+                {
+                    "text": (
+                        "### Summary\n"
+                        "Not semantically equivalent and cannot say safe for guest.\n"
+                        "Add `verify_webhook_hmac()` at `shop/api.py:9`.\n"
+                        "Workflow `.github/workflows/ci.yml:1` is valid.\n"
+                    )
+                },
+            )()
+
+    class _CollisionClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.models = _CollisionModels()
+
+    monkeypatch.setattr(genai, "Client", _CollisionClient)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    _git("add", ".github/workflows/ci.yml")
+    _git("commit", "-m", "add workflow")
+
+    out_md = tmp_path / "pr.md"
+    out_comments = tmp_path / "comments.json"
+    storage_dir = tmp_path / "cache"
+    rc = cli_main(
+        [
+            "--mode",
+            "pr",
+            "--repo",
+            str(repo),
+            "--base",
+            "HEAD~2",
+            "--head",
+            "HEAD",
+            "--out-md",
+            str(out_md),
+            "--out-comments",
+            str(out_comments),
+            "--storage-dir",
+            str(storage_dir),
+        ]
+    )
+    assert rc == 0
+    assert classifier_calls["n"] == 1
+    assert "[UNVERIFIED CLAIM" not in out_md.read_text(encoding="utf-8")
+    comments = json.loads(out_comments.read_text(encoding="utf-8"))
+    # safe_ep's witness path was pruned by real_auth.py::gate_req; unsafe_ep must remain!
+    escal_syms = {
+        c["body"].split("(`", 1)[1].split("`)", 1)[0]
+        for c in comments
+        if "GUEST_PRIVILEGE_ESCALATION" in c["body"]
+    }
+    assert "unsafe_ep" in escal_syms
+    assert "safe_ep" not in escal_syms
+
+    # Second run reuses SQLite cache in --storage-dir (0 Stage-4 classifier calls)
+    rc2 = cli_main(
+        [
+            "--mode",
+            "pr",
+            "--repo",
+            str(repo),
+            "--base",
+            "HEAD~2",
+            "--head",
+            "HEAD",
+            "--out-md",
+            str(out_md),
+            "--out-comments",
+            str(out_comments),
+            "--storage-dir",
+            str(storage_dir),
+        ]
+    )
+    assert rc2 == 0
+    assert classifier_calls["n"] == 1
+
+
+def test_claim_verifier_handles_negation_remediation_config_files_and_uncited_calls(
+    tmp_path: Path,
+) -> None:
+    """Negated claims, proposed fix helpers, and repo YAML/JSON files do not false-positive."""
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text(
+        "name: CI\non: push\n", encoding="utf-8"
+    )
+    (tmp_path / "app.py").write_text(
+        "def real_fn(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+
+    report = analyze_repository(tmp_path)
+    good_md = (
+        "1. `.github/workflows/ci.yml:2` triggers on push.\n"
+        "2. Add `verify_webhook_hmac()` in `app.py:1` before processing.\n"
+        "3. `real_fn` is not semantically equivalent and cannot be assumed safe for guest.\n"
+    )
+    verified_ok, claims_ok = verify_review_claims(good_md, report)
+    assert claims_ok == []
+    assert "[UNVERIFIED CLAIM" not in verified_ok
+
+    bad_md = "This path invokes `phantom_helper_xyz()` directly without checks.\n"
+    verified_bad, claims_bad = verify_review_claims(bad_md, report)
+    assert any(
+        c["type"] == "UNKNOWN_SYMBOL" and c["target"] == "phantom_helper_xyz"
+        for c in claims_bad
+    )
+    assert "[UNVERIFIED CLAIM:" in verified_bad
+
+
