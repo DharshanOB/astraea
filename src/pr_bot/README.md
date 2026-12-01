@@ -8,7 +8,7 @@
 - `prompts.py`: Builds domain-aware system instructions (`build_system_instruction`) and full-context (unlimited by default) line-numbered prompts (`build_review_prompt`, `build_pr_reply_prompt`) with prioritized diffs and cross-app/process context.
 - `claim_verifier.py`: Extracts and diff-validates AI inline review comments (`extract_ai_inline_comments`) and runs the negation/remediation-aware claim gate (`verify_review_claims`).
 - `gemini_reviewer.py`: Runs batched Stage-4 helper classification (`classify_custom_guard_helpers`) and calls Gemini Developer API / OpenCode Console / Vertex AI / `agy` CLI with `retryDelay`-aware `429` backoff (`generate_vertex_gemini_review`, `generate_pr_reply`).
-- `cli.py`: CLI entrypoint (`astraea-review`), supporting `--bench`, `--dep-app`, `--deps-map`, `--fetch-deps` (or `ASTRAEA_FETCH_DEPS=true`), and `--max-summary-chars` (60,000 in PR workflows to stay under GitHub's 65KB comment limit).
+- `cli.py`: CLI entrypoint (`astraea-review`), supporting `--bench`, `--dep-app`, `--deps-map`, and `--fetch-deps` (or `ASTRAEA_FETCH_DEPS=true`) with no summary length limit by default (GitHub Actions `pr-review.yml` automatically splits >62KB summaries across multi-part PR comments without truncating content).
 - MCP Server (`mcp_server/code_index_server.py`): Exposes `extract_process_flows`, `trace_doctype_lifecycle`, and `inspect_cross_app_overrides` alongside hybrid search and permission auditing.
 
 ## GitHub Actions Setup

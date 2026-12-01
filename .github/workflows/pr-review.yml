@@ -113,7 +113,6 @@ jobs:
             --repo . \
             --base "$BASE_REF" \
             --head "$HEAD_REF" \
-            --max-summary-chars 60000 \
             --out-md pr_review_summary.md \
             --out-deterministic-md pr_4layer_report.md \
             --out-gemini-md pr_gemini_review.md \
@@ -156,17 +155,60 @@ jobs:
           pr_num = os.environ["PR_NUMBER"]
           marker = "<!-- astraea-pr-review -->"
           with open("pr_review_summary.md", encoding="utf-8") as fh:
-              summary_body = fh.read()
-          if marker not in summary_body:
-              summary_body = f"{marker}\n{summary_body}"
+              summary_body = fh.read().strip()
           hint = (
               "\n\n---\n_Reply with `@astraea <question>` in this PR or any inline review "
               "thread to ask what's wrong or how to fix it._"
           )
           if hint.strip() not in summary_body:
-              summary_body = f"{summary_body.rstrip()}{hint}"
+              summary_body = f"{summary_body}{hint}"
 
-          existing_id = None
+          def split_chunks(text: str, limit: int = 62000) -> list[str]:
+              if len(text) + 128 <= limit:
+                  return [f"{marker}\n{text}"]
+              raw_chunks: list[str] = []
+              cur: list[str] = []
+              cur_len = 0
+              fence_header: str | None = None
+              in_details = False
+              for line in text.splitlines(keepends=True):
+                  if cur and cur_len + len(line) > limit - 256:
+                      if fence_header is not None:
+                          cur.append("```\n")
+                      if in_details:
+                          cur.append("</details>\n")
+                      raw_chunks.append("".join(cur))
+                      cur = []
+                      cur_len = 0
+                      if in_details:
+                          reopen = "<details open>\n<summary>Continued</summary>\n\n"
+                          cur.append(reopen)
+                          cur_len += len(reopen)
+                      if fence_header is not None:
+                          reopen_f = f"{fence_header}\n"
+                          cur.append(reopen_f)
+                          cur_len += len(reopen_f)
+                  cur.append(line)
+                  cur_len += len(line)
+                  stripped = line.strip()
+                  if stripped.startswith("```"):
+                      fence_header = stripped if fence_header is None else None
+                  elif "<details" in stripped and "</details>" not in stripped:
+                      in_details = True
+                  elif "</details>" in stripped:
+                      in_details = False
+              if cur:
+                  raw_chunks.append("".join(cur))
+              total = len(raw_chunks)
+              return [
+                  f"{marker}\n<!-- part {idx}/{total} -->\n"
+                  + (f"> *Astraea PR Review — Part {idx}/{total}*\n\n" if total > 1 else "")
+                  + chunk
+                  for idx, chunk in enumerate(raw_chunks, 1)
+              ]
+
+          chunks = split_chunks(summary_body)
+          existing_ids: list[str] = []
           list_proc = subprocess.run(
               [
                   "gh",
@@ -181,36 +223,43 @@ jobs:
               check=False,
           )
           if list_proc.returncode == 0 and list_proc.stdout.strip():
-              existing_id = list_proc.stdout.strip().splitlines()[0]
+              existing_ids = [ln.strip() for ln in list_proc.stdout.splitlines() if ln.strip()]
 
-          payload = json.dumps({"body": summary_body})
-          if existing_id is not None:
+          for idx, body_chunk in enumerate(chunks):
+              payload = json.dumps({"body": body_chunk})
+              if idx < len(existing_ids):
+                  subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          "--method",
+                          "PATCH",
+                          f"repos/{repo}/issues/comments/{existing_ids[idx]}",
+                          "--input",
+                          "-",
+                      ],
+                      input=payload,
+                      text=True,
+                      check=True,
+                  )
+              else:
+                  subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          f"repos/{repo}/issues/{pr_num}/comments",
+                          "--input",
+                          "-",
+                      ],
+                      input=payload,
+                      text=True,
+                      check=True,
+                  )
+
+          for stale_id in existing_ids[len(chunks):]:
               subprocess.run(
-                  [
-                      "gh",
-                      "api",
-                      "--method",
-                      "PATCH",
-                      f"repos/{repo}/issues/comments/{existing_id}",
-                      "--input",
-                      "-",
-                  ],
-                  input=payload,
-                  text=True,
-                  check=True,
-              )
-          else:
-              subprocess.run(
-                  [
-                      "gh",
-                      "api",
-                      f"repos/{repo}/issues/{pr_num}/comments",
-                      "--input",
-                      "-",
-                  ],
-                  input=payload,
-                  text=True,
-                  check=True,
+                  ["gh", "api", "--method", "DELETE", f"repos/{repo}/issues/comments/{stale_id}"],
+                  check=False,
               )
 
           with open("pr_review_comments.json", encoding="utf-8") as fh:
