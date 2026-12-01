@@ -26,6 +26,7 @@ from indexer.permission_auditor import (
 )
 from indexer.process_mining import ProcessGraph, diff_process_graphs
 from mcp_server.code_index_server import CodeIndexPipeline
+from pr_bot.skill_loader import build_skills_context
 from storage.hybrid_store import compute_wl_ir_vector, cosine_similarity
 
 logger = logging.getLogger(__name__)
@@ -301,10 +302,13 @@ class PRReviewReport(BaseModel):
     process_summary: dict[str, Any] = Field(default_factory=dict)
     process_diff: dict[str, Any] = Field(default_factory=dict)
     process_mermaid: str = ""
+    active_skills: list[str] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
     changed_hunks: dict[str, list[tuple[int, int]]] = Field(default_factory=dict, exclude=True)
     indexed_file_lines: dict[str, int] = Field(default_factory=dict, exclude=True)
     indexed_symbols: set[str] = Field(default_factory=set, exclude=True)
+    repo_root_hint: str = Field(default="", exclude=True)
+    skills_dirs_config: list[str] = Field(default_factory=list, exclude=True)
 
     def to_markdown(self) -> str:
         """Render a clean GitHub PR summary comment with compiler, CPG, and permission checks."""
@@ -362,6 +366,11 @@ class PRReviewReport(BaseModel):
             process_diff=self.process_diff,
             process_mermaid=self.process_mermaid,
         )
+        if self.active_skills:
+            skills_str = ", ".join(f"`{_sanitize_md_inline(s)}`" for s in self.active_skills)
+            lines.extend(
+                [f"**Active Review Skills ({len(self.active_skills)}):** {skills_str}", ""]
+            )
 
         callers_edges = [
             (_sanitize_md_inline(fn.symbol_name), _sanitize_md_inline(caller))
@@ -410,10 +419,13 @@ class RepoReviewReport(BaseModel):
     cross_app_overrides: list[dict[str, Any]] = Field(default_factory=list)
     process_summary: dict[str, Any] = Field(default_factory=dict)
     process_mermaid: str = ""
+    active_skills: list[str] = Field(default_factory=list)
     delta_summary: dict[str, Any] = Field(default_factory=dict)
     findings: list[ReviewFinding] = Field(default_factory=list)
     indexed_file_lines: dict[str, int] = Field(default_factory=dict, exclude=True)
     indexed_symbols: set[str] = Field(default_factory=set, exclude=True)
+    repo_root_hint: str = Field(default="", exclude=True)
+    skills_dirs_config: list[str] = Field(default_factory=list, exclude=True)
 
     def snapshot(self) -> dict[str, Any]:
         """Return a compact baseline snapshot for run-to-run diffing."""
@@ -457,6 +469,11 @@ class RepoReviewReport(BaseModel):
             process_diff=None,
             process_mermaid=self.process_mermaid,
         )
+        if self.active_skills:
+            skills_str = ", ".join(f"`{_sanitize_md_inline(s)}`" for s in self.active_skills)
+            lines.extend(
+                [f"**Active Review Skills ({len(self.active_skills)}):** {skills_str}", ""]
+            )
 
         if self.delta_summary:
             lines.extend(["### Changes Since Last Run", ""])
@@ -1115,6 +1132,7 @@ def analyze_pr_directories(
     dep_apps: list[str | Path] | None = None,
     deps_map: dict[str, str | Path] | None = None,
     fetch_deps: bool = False,
+    skills_dirs: list[str | Path] | None = None,
 ) -> PRReviewReport:
     """Compare base_dir vs head_dir across all 4 layers for files/lines touched in diff_text."""
     changed_hunks = parse_unified_diff(diff_text)
@@ -1342,7 +1360,9 @@ def analyze_pr_directories(
     )
     for item in head_perm_res.findings:
         perm_key = (item["category"], item["file_path"], item["symbol_name"], item["message"])
-        is_new_global = item["category"] in new_global_risk_cats
+        is_new_global = item["category"] in new_global_risk_cats or (
+            item["category"] == "DEAD_CODE" and "0 incoming CPG callers" in item["message"]
+        )
         if (item["file_path"] in changed_hunks or is_new_global) and (
             perm_key not in base_perm_keys
         ):
@@ -1419,6 +1439,20 @@ def analyze_pr_directories(
         extra_files=list(changed_hunks.keys()),
     ) or bool(head_dep_index and (head_dep_index.hooks_by_app or head_dep_index.doctypes))
 
+    resolved_skill_dirs = [str(Path(p).expanduser()) for p in (skills_dirs or ())]
+    skill_sel = build_skills_context(
+        "pr",
+        has_frappe=has_frappe_context,
+        file_paths=list(changed_hunks.keys()) + [f.file_path for f in findings],
+        code_context="\n".join(str(m.get("source_text", "")) for m in modified_sources)
+        + "\n"
+        + diff_text,
+        finding_categories=[f.category for f in findings],
+        budget_chars=None,
+        repo_root=head_dir,
+        extra_skills_dirs=resolved_skill_dirs,
+    )
+
     return PRReviewReport(
         base_ref=base_ref,
         head_ref=head_ref,
@@ -1435,10 +1469,13 @@ def analyze_pr_directories(
         process_summary=proc_summary,
         process_diff=proc_diff_dict,
         process_mermaid=proc_mermaid,
+        active_skills=list(skill_sel.skills_used),
         findings=findings,
         changed_hunks=changed_hunks,
         indexed_file_lines=indexed_file_lines,
         indexed_symbols=indexed_symbols,
+        repo_root_hint=str(head_dir),
+        skills_dirs_config=resolved_skill_dirs,
     )
 
 
@@ -1504,6 +1541,7 @@ def analyze_git_pr(
     dep_apps: list[str | Path] | None = None,
     deps_map: dict[str, str | Path] | None = None,
     fetch_deps: bool = False,
+    skills_dirs: list[str | Path] | None = None,
 ) -> PRReviewReport:
     """Run base-vs-head 4-layer PR analysis using isolated git worktrees."""
     base_ref = validate_git_ref(base_ref)
@@ -1540,7 +1578,7 @@ def analyze_git_pr(
                 added_worktrees.append(wt_path)
             base_cc = _remap_compile_commands(cc_path, repo, base_wt, tmp_dir / "cc_base.json")
             head_cc = _remap_compile_commands(cc_path, repo, head_wt, tmp_dir / "cc_head.json")
-            return analyze_pr_directories(
+            report = analyze_pr_directories(
                 base_dir=base_wt,
                 head_dir=head_wt,
                 diff_text=diff_proc.stdout,
@@ -1552,7 +1590,11 @@ def analyze_git_pr(
                 dep_apps=dep_apps,
                 deps_map=deps_map,
                 fetch_deps=fetch_deps,
+                skills_dirs=skills_dirs,
             )
+            # Point prompt-time skill lookup at the persistent clone after temp worktrees close.
+            report.repo_root_hint = str(repo)
+            return report
         finally:
             for wt_path in added_worktrees:
                 subprocess.run(
@@ -1654,6 +1696,7 @@ def analyze_repository(
     dep_apps: list[str | Path] | None = None,
     deps_map: dict[str, str | Path] | None = None,
     fetch_deps: bool = False,
+    skills_dirs: list[str | Path] | None = None,
 ) -> RepoReviewReport:
     """Run a full-repository audit for periodic or manual reviews."""
     root = Path(repo_path).resolve()
@@ -1844,6 +1887,21 @@ def analyze_repository(
         else ""
     )
     dep_apps_summary = dep_index.to_metadata_summary() if dep_index is not None else []
+    resolved_skill_dirs = [str(Path(p).expanduser()) for p in (skills_dirs or ())]
+    repo_code_parts = [str(h.get("source_text", "")) for h in hotspot_sources[:20]]
+    if sum(len(p) for p in repo_code_parts) < 8000:
+        for unit in list(pipe.store.units.values())[:40]:
+            repo_code_parts.append(unit.ast_chunk.source_text[:1000])
+    skill_sel = build_skills_context(
+        "repo",
+        has_frappe=has_frappe_context,
+        file_paths=list(indexed_file_lines.keys()),
+        code_context="\n".join(repo_code_parts),
+        finding_categories=[f.category for f in findings],
+        budget_chars=None,
+        repo_root=root,
+        extra_skills_dirs=resolved_skill_dirs,
+    )
 
     return RepoReviewReport(
         repo_path=str(root),
@@ -1863,8 +1921,11 @@ def analyze_repository(
         cross_app_overrides=cross_app_overrides,
         process_summary=proc_summary,
         process_mermaid=proc_mermaid,
+        active_skills=list(skill_sel.skills_used),
         delta_summary=delta_summary,
         findings=findings,
         indexed_file_lines=indexed_file_lines,
         indexed_symbols=indexed_symbols,
+        repo_root_hint=str(root),
+        skills_dirs_config=resolved_skill_dirs,
     )

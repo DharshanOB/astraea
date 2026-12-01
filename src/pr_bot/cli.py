@@ -164,6 +164,7 @@ def _run_reply_mode(args: argparse.Namespace) -> int:
                 dep_apps=getattr(args, "dep_app", None),
                 deps_map=_parse_deps_map_args(getattr(args, "deps_map", None)),
                 fetch_deps=bool(getattr(args, "fetch_deps", False)),
+                skills_dirs=getattr(args, "skills_dir", None),
             )
         except Exception as exc:
             logger.warning("PR analysis skipped in reply mode (%s)", exc)
@@ -309,6 +310,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Shallow-clone missing required Frappe apps into ~/.cache/astraea/deps.",
     )
     parser.add_argument(
+        "--skills-dir",
+        action="append",
+        default=None,
+        help="Additional directory containing markdown skills or instructions (repeatable).",
+    )
+    parser.add_argument(
         "--max-summary-chars",
         type=int,
         default=int(os.environ.get("ASTRAEA_MAX_SUMMARY_CHARS") or 0),
@@ -331,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
             dep_apps=args.dep_app,
             deps_map=parsed_deps_map,
             fetch_deps=args.fetch_deps,
+            skills_dirs=args.skills_dir,
         )
         if args.out_baseline:
             Path(args.out_baseline).write_text(
@@ -348,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
             dep_apps=args.dep_app,
             deps_map=parsed_deps_map,
             fetch_deps=args.fetch_deps,
+            skills_dirs=args.skills_dir,
         )
         repo_root = Path(args.repo).resolve()
         effective_base = resolve_merge_base(repo_root, base_ref, head_ref)

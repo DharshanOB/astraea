@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -229,6 +230,8 @@ def _append_diff_and_skills(
     has_frappe: bool,
     skill_fraction: float,
     skill_inputs: tuple[tuple[str, ...], str, tuple[str, ...]],
+    repo_root: Path | None = None,
+    extra_skills_dirs: Sequence[str | Path] | None = None,
 ) -> int | None:
     """Append prioritized git diff and budget-bounded review skills to prompt sections."""
     skill_reserve: int | None = None
@@ -271,6 +274,8 @@ def _append_diff_and_skills(
             code_context=skill_ctx,
             finding_categories=skill_cats,
             budget_chars=skill_budget,
+            repo_root=repo_root,
+            extra_skills_dirs=extra_skills_dirs or (),
         )
         if skill_sel.rendered_markdown:
             sections.append(skill_sel.rendered_markdown)
@@ -319,6 +324,7 @@ def build_system_instruction(
         "AST complexity",
         "SCIP/CPG blast radius",
         "witness paths",
+        "dead code & coding standards",
         "permission & security checks",
     ]
     if has_native_lowering:
@@ -754,6 +760,9 @@ def build_review_prompt(
     has_native = _uses_compiler_lowering(report, diff_text)
     has_frappe = _has_frappe_context(report, diff_text)
     is_pr = hasattr(report, "changed_functions")
+    repo_hint = str(
+        getattr(report, "repo_root_hint", "") or getattr(report, "repo_path", "") or ""
+    )
 
     remaining = _append_diff_and_skills(
         sections,
@@ -766,6 +775,8 @@ def build_review_prompt(
         has_frappe=has_frappe,
         skill_fraction=0.18,
         skill_inputs=_collect_skill_inputs(report, diff_text),
+        repo_root=Path(repo_hint) if repo_hint else None,
+        extra_skills_dirs=getattr(report, "skills_dirs_config", ()),
     )
 
     if is_pr:
@@ -777,10 +788,10 @@ def build_review_prompt(
         )
         arch_focus = (
             "function-by-function review of touched code, compiler/bytecode lowering "
-            "regressions, CPG callers/callees impact, and edge cases"
+            "regressions, CPG callers/callees impact, dead code, coding standards, and edge cases"
             if has_native
             else "function-by-function review of touched code, CPG callers/callees impact, "
-            "correctness, and edge cases"
+            "dead code, coding standards, correctness, and edge cases"
         )
         sections.append(
             "Provide:\n"
@@ -912,6 +923,11 @@ def build_pr_reply_prompt(
     reply_has_frappe = _has_frappe_context(
         report, f"{diff_text}\n{diff_hunk}\n{file_snippet}\n{question}"
     )
+    reply_hint = (
+        str(getattr(report, "repo_root_hint", "") or getattr(report, "repo_path", "") or "")
+        if report is not None
+        else ""
+    )
     _append_diff_and_skills(
         sections,
         diff_header="### Unified PR Diff",
@@ -928,6 +944,8 @@ def build_pr_reply_prompt(
             extra_paths=[file_path] if file_path else None,
             extra_text=f"{question}\n{diff_hunk}\n{file_snippet}",
         ),
+        repo_root=Path(reply_hint) if reply_hint else None,
+        extra_skills_dirs=getattr(report, "skills_dirs_config", ()) if report is not None else (),
     )
 
     sections.append(

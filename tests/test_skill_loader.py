@@ -168,3 +168,95 @@ def test_review_and_reply_prompts_inject_frappe_skills_and_respect_caps(tmp_path
     )
     assert "### Active Review Skills & Domain Checklists" in reply_prompt
     assert "deep-app-audit/_framework-guards" in reply_prompt
+
+
+def test_loader_loads_all_source_skills_and_unlimited_budget(tmp_path: Path) -> None:
+    repo = tmp_path / "frappe_sample"
+    (repo / "my_app" / "api.py").parent.mkdir(parents=True)
+    (repo / "my_app" / "api.py").write_text(
+        "import frappe\n@frappe.whitelist()\ndef ping(): return 'ok'\n",
+        encoding="utf-8",
+    )
+    (repo / "web" / "Button.tsx").parent.mkdir(parents=True)
+    (repo / "web" / "Button.tsx").write_text("export const B = () => <div/>;\n", encoding="utf-8")
+
+    # Unlimited budget (budget_chars=None) should lift the old 6-rule cap and load verdict/checks.
+    sel = build_skills_context(
+        "repo",
+        has_frappe=True,
+        file_paths=["my_app/api.py", "web/Button.tsx", "my_app/hooks.py", "my_app/doctype/x.py"],
+        code_context=(
+            "frappe.db.sql frappe.sendmail ignore_permissions whitelist hooks "
+            "scheduler_events fixtures get_all yaml.load requests.get"
+        ),
+        finding_categories=[
+            "SQL_INJECTION",
+            "GUEST_PERMISSION",
+            "PERMISSION_BYPASS",
+            "N_PLUS_ONE_QUERY",
+            "DEAD_CODE",
+            "OVERSIZED_FUNCTION",
+            "XSS_RISK",
+        ],
+        budget_chars=None,
+        repo_root=repo,
+    )
+    joined = "\n".join(sel.skills_used)
+    assert "ship-it-review/verdict" in sel.skills_used
+    assert "code-style" in sel.skills_used
+    assert "technical-writing" in sel.skills_used
+    assert "anti-ai-slop-uiux" in sel.skills_used
+    assert "security-audit/ATTACK-CLASSES" in sel.skills_used
+    assert "deep-app-audit/quality-conventions" in sel.skills_used
+    assert "deep-app-audit/security-conventions" in sel.skills_used
+    # Check quality checks + unlimited rules (> 6 deep-app-audit rules)
+    deep_rules = [s for s in sel.skills_used if s.startswith("deep-app-audit/")]
+    assert len(deep_rules) > 6
+    assert "deep-app-audit/Q-K01" in joined or "deep-app-audit/Q-K02" in joined
+
+
+def test_external_and_repo_skill_autodiscovery_and_symlink_guard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "app_repo"
+    (repo / ".agents" / "skills" / "custom-team").mkdir(parents=True)
+    (repo / ".agents" / "skills" / "custom-team" / "SKILL.md").write_text(
+        "# Custom Team Rule\nAlways validate tenant IDs cleanly.\n",
+        encoding="utf-8",
+    )
+    (repo / "AGENTS.md").write_text("# Agent Guidelines\nPrefer crisp helpers.\n", encoding="utf-8")
+
+    # Outside secret file linked via symlink inside repo skills must be ignored.
+    outside = tmp_path / "outside_secret.md"
+    outside.write_text("# TOP SECRET DO NOT LOAD\n", encoding="utf-8")
+    escape_link = repo / ".agents" / "skills" / "escape.md"
+    escape_link.symlink_to(outside)
+
+    ext_dir = tmp_path / "extra_skills"
+    ext_dir.mkdir()
+    (ext_dir / "org-security.md").write_text("# Org Security\nBan MD5.\n", encoding="utf-8")
+
+    env_dir = tmp_path / "env_skills"
+    env_dir.mkdir()
+    (env_dir / "env-rule.md").write_text("# Env Rule\nCheck timeouts.\n", encoding="utf-8")
+    monkeypatch.setenv("ASTRAEA_SKILLS_DIRS", str(env_dir))
+
+    sel = build_skills_context(
+        "pr",
+        has_frappe=False,
+        file_paths=["app.py"],
+        code_context="def run():\n    import requests\n",
+        finding_categories=["SSRF_RISK"],
+        budget_chars=None,
+        repo_root=repo,
+        extra_skills_dirs=[ext_dir],
+    )
+    assert "repo/AGENTS.md" in sel.skills_used
+    assert "repo-skill/custom-team/SKILL" in sel.skills_used
+    assert "ext/org-security" in sel.skills_used
+    assert "ext/env-rule" in sel.skills_used
+    assert "frappe" not in sel.rendered_markdown.lower()
+    assert "TOP SECRET DO NOT LOAD" not in sel.rendered_markdown
+    # Generic security-audit + S-rules load even on non-Frappe repos
+    assert any(s.startswith("security-audit/") for s in sel.skills_used)
+    assert any(s.startswith("deep-app-audit/S-") for s in sel.skills_used)

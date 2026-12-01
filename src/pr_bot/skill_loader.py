@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from pr_bot.external_skills import discover_external_skills, select_security_audit_modules
+
 SKILLS_ROOT = Path(__file__).resolve().parent / "skills"
 
 _UI_EXTENSIONS: frozenset[str] = frozenset(
@@ -86,11 +88,23 @@ _CATEGORY_TO_RULE_IDS: dict[str, tuple[str, ...]] = {
     "OVERRIDE_MISSING_SUPER": ("Q-K01", "Q-A02", "Q-A03"),
     "BROKEN_HOOK_PATH": ("Q-A14", "Q-K02"),
     "HOOK_SIGNATURE_MISMATCH": ("Q-A25", "Q-K02"),
+    "UNSAFE_DESERIALIZATION": ("S-B07", "S-E01"),
+    "SSRF_RISK": ("S-F01", "S-F02", "S-F03"),
+    "TLS_DISABLED": ("S-F01", "S-G04"),
+    "WEAK_CRYPTO": ("S-G03", "S-G04"),
+    "HARDCODED_SECRET": ("S-G01", "S-G02"),
+    "PATH_TRAVERSAL": ("S-E01", "S-E02", "S-E04"),
+    "XSS_RISK": ("S-C01", "S-C02", "S-C03", "S-C05"),
+    "MASS_ASSIGNMENT": ("S-H01", "S-H02"),
+    "OVER_FETCHING": ("S-I01", "S-I02", "S-I03", "S-I04"),
+    "N_PLUS_ONE_QUERY": ("S-K01", "Q-B06"),
+    "BROAD_EXCEPT": ("Q-B02",),
+    "DEAD_CODE": ("Q-A18", "Q-B01"),
 }
 
 _PATH_SIGNAL_BOOSTS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("hooks.py", ("Q-A14", "Q-A24", "Q-A25")),
-    ("overrides", ("Q-K01", "Q-A02", "Q-A03", "Q-B01")),
+    ("hooks.py", ("Q-A14", "Q-A24", "Q-A25", "Q-K01", "Q-K02")),
+    ("overrides", ("Q-K01", "Q-K02", "Q-A02", "Q-A03", "Q-B01")),
     ("/report/", ("S-A13", "S-B01", "S-I01", "S-I03")),
     ("patches", ("Q-B11", "Q-B12", "Q-B13")),
     ("doctype/", ("S-A05", "Q-A17", "Q-A19", "S-P02")),
@@ -185,11 +199,20 @@ def _read_skill_file(relative_path: str) -> str:
 
 
 def _clean_review_lens(markdown: str, *, allow_frappe: bool) -> str:
-    """Strip frontmatter, external output schema directives, dummy examples, and footers."""
+    """Strip frontmatter, live-bench harness sections, output directives, and footers."""
     _, body = parse_frontmatter(markdown)
     cleaned_lines: list[str] = []
+    skip_section = False
     for line in body.splitlines():
         stripped = line.strip()
+        if re.match(r"^##\s+Live test site\b", stripped, re.IGNORECASE):
+            skip_section = True
+            continue
+        if skip_section:
+            if stripped.startswith("## "):
+                skip_section = False
+            else:
+                continue
         if "Report findings in the format in [verdict.md]" in stripped:
             line = re.sub(
                 r"\s*Report findings in the format in \[verdict\.md\]\([^)]*\)\.\s*",
@@ -204,6 +227,8 @@ def _clean_review_lens(markdown: str, *, allow_frappe: bool) -> str:
         ):
             continue
         if re.match(r"^#\s*my_app/\S+", stripped):
+            continue
+        if "verdict.md" in stripped or "Step 8 posts them in order" in stripped:
             continue
         if not allow_frappe and "frappe" in stripped.lower():
             continue
@@ -294,6 +319,7 @@ def _load_deep_audit_index() -> tuple[tuple[AuditRule, ...], dict[str, str]]:
     scan_dirs: tuple[tuple[str, Path], ...] = (
         ("quality", audit_root / "quality" / "A-customization"),
         ("quality", audit_root / "quality" / "B-correctness"),
+        ("quality", audit_root / "quality" / "checks"),
         ("security", audit_root / "security"),
     )
     for track, base_dir in scan_dirs:
@@ -336,6 +362,12 @@ def _load_deep_audit_index() -> tuple[tuple[AuditRule, ...], dict[str, str]]:
             mech_id = meta.get("id") or mech_path.stem.split("-", 1)[0]
             if mech_id:
                 mechanisms[mech_id] = body
+    for conv_key, rel_conv in (
+        ("quality_conventions", audit_root / "quality" / "_conventions.md"),
+        ("security_conventions", audit_root / "security" / "_conventions.md"),
+    ):
+        if rel_conv.is_file():
+            mechanisms[conv_key] = rel_conv.read_text(encoding="utf-8")
     return tuple(rules), mechanisms
 
 
@@ -365,7 +397,10 @@ def _score_audit_rule(
 
     for needle, boosted_ids in _PATH_SIGNAL_BOOSTS:
         if rule.rule_id in boosted_ids and any(needle in fp for fp in paths_lower):
-            score += 2 if needle == "hooks.py" else 5
+            if needle == "hooks.py" and rule.rule_id in ("Q-K01", "Q-K02"):
+                score += 6
+            else:
+                score += 2 if needle == "hooks.py" else 5
 
     find_matches = 0
     for sig in rule.find_signals:
@@ -393,11 +428,13 @@ def _select_audit_rules(
     file_paths: Iterable[str],
     code_context: str,
     finding_categories: Iterable[str],
-    max_rules: int,
+    max_rules: int | None,
+    allow_frappe: bool = True,
+    tracks: frozenset[str] = frozenset({"quality", "security"}),
 ) -> list[AuditRule]:
-    """Return top-ranked deep-app-audit rules matching the inspected codebase context."""
+    """Return ranked deep-app-audit rules matching the inspected codebase context."""
     rules, _ = _load_deep_audit_index()
-    if not rules or max_rules <= 0:
+    if not rules or (max_rules is not None and max_rules <= 0):
         return []
     haystack_lower = code_context.lower()
     paths_lower = tuple(p.lower() for p in file_paths)
@@ -405,11 +442,19 @@ def _select_audit_rules(
 
     scored: list[tuple[int, str, AuditRule]] = []
     for rule in rules:
+        if rule.track not in tracks:
+            continue
+        if not allow_frappe and any(
+            tok in rule.title.lower()
+            for tok in ("frappe", "doctype", "whitelist", "hook", "patch", "install", "erpnext")
+        ):
+            continue
         pts = _score_audit_rule(rule, haystack_lower, paths_lower, categories_upper)
         if pts >= 6:
             scored.append((pts, rule.rule_id, rule))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [rule for _, _, rule in scored[:max_rules]]
+    selected = [rule for _, _, rule in scored]
+    return selected[:max_rules] if max_rules is not None else selected
 
 
 def _has_extension_match(file_paths: Iterable[str], extensions: frozenset[str]) -> bool:
@@ -442,9 +487,13 @@ def _assemble_skill_blocks(
     code_context: str,
     finding_categories: Iterable[str],
     budget_chars: int | None,
+    repo_root: Path | None = None,
+    extra_skills_dirs: Iterable[str | Path] = (),
 ) -> list[tuple[str, str]]:
     """Collect prioritized `(skill_label, markdown_content)` blocks for the current review."""
     blocks: list[tuple[str, str]] = []
+    bounded = budget_chars is not None
+    cats_tuple = tuple(str(c) for c in finding_categories)
 
     code_style = _clean_review_lens(
         _read_skill_file("code-style/SKILL.md"), allow_frappe=has_frappe
@@ -464,6 +513,11 @@ def _assemble_skill_blocks(
         )
         if taste:
             blocks.append(("ship-it-review/taste", taste))
+        verdict_raw = _read_skill_file("ship-it-review/verdict.md")
+        verdict_sections = _extract_sections(verdict_raw, ("Finding",))
+        verdict_clean = _clean_review_lens(verdict_sections, allow_frappe=has_frappe)
+        if verdict_clean:
+            blocks.append(("ship-it-review/verdict", verdict_clean))
 
     if _has_extension_match(file_paths, _UI_EXTENSIONS):
         ui_raw = _read_skill_file("ui-design/SKILL.md")
@@ -473,8 +527,19 @@ def _assemble_skill_blocks(
         )
         if ui_clean:
             blocks.append(("ui-design", ui_clean))
+        slop_raw = _read_skill_file("anti-ai-slop-uiux/SKILL.md")
+        slop_clean = _clean_review_lens(slop_raw, allow_frappe=has_frappe)
+        if slop_clean:
+            slop_md = _compact_markdown(slop_clean, 4_500) if bounded else slop_clean
+            blocks.append(("anti-ai-slop-uiux", slop_md))
+        slop_code = _clean_review_lens(
+            _read_skill_file("anti-ai-slop-uiux/references/slop-code-patterns.md"),
+            allow_frappe=has_frappe,
+        )
+        if slop_code:
+            blocks.append(("anti-ai-slop-uiux/slop-code-patterns", slop_code))
 
-    if mode != "repo" and _has_extension_match(file_paths, _DOC_EXTENSIONS):
+    if mode == "repo" or _has_extension_match(file_paths, _DOC_EXTENSIONS):
         tech_raw = _read_skill_file("technical-writing/SKILL.md")
         tech_clean = _clean_review_lens(tech_raw, allow_frappe=has_frappe)
         if tech_clean:
@@ -486,6 +551,34 @@ def _assemble_skill_blocks(
             )
             blocks.append(("technical-writing", framed))
 
+    # Attach repo-local conventions/skills and operator --skills-dir overrides early in context.
+    blocks.extend(
+        discover_external_skills(
+            repo_root=repo_root,
+            extra_skills_dirs=extra_skills_dirs,
+            allow_frappe=has_frappe,
+            clean_fn=lambda text, allow: _clean_review_lens(text, allow_frappe=allow),
+            compact_fn=_compact_markdown,
+            bounded=bounded,
+        )
+    )
+
+    # Multi-language source security guides (`security-audit/*`) apply across all repositories.
+    blocks.extend(
+        select_security_audit_modules(
+            skills_root=SKILLS_ROOT,
+            mode=mode,
+            file_paths=file_paths,
+            code_context=code_context,
+            finding_categories=cats_tuple,
+            allow_frappe=has_frappe,
+            clean_fn=lambda text, allow: _clean_review_lens(text, allow_frappe=allow),
+            compact_fn=_compact_markdown,
+            bounded=bounded,
+        )
+    )
+
+    _, mechanisms = _load_deep_audit_index()
     if has_frappe:
         frappe_review = _clean_review_lens(
             _read_skill_file("frappe-code-review/SKILL.md"), allow_frappe=True
@@ -504,42 +597,79 @@ def _assemble_skill_blocks(
             guards_clean = _clean_review_lens(guards_raw, allow_frappe=True)
             blocks.append(("deep-app-audit/_framework-guards", guards_clean))
 
-        if budget_chars is None or budget_chars >= 20_000:
-            max_rules = 6
-        else:
-            max_rules = 3
-        if mode == "reply":
+        if not bounded:
+            for conv_key, label in (
+                ("security_conventions", "deep-app-audit/security-conventions"),
+                ("quality_conventions", "deep-app-audit/quality-conventions"),
+            ):
+                if conv_body := mechanisms.get(conv_key):
+                    blocks.append((label, _clean_review_lens(conv_body, allow_frappe=True)))
+
+        if budget_chars is None:
+            max_rules: int | None = None
+        elif mode == "reply":
             max_rules = 2
+        elif budget_chars >= 20_000:
+            max_rules = 8
+        else:
+            max_rules = 4
+
         matched_rules = _select_audit_rules(
             file_paths=file_paths,
             code_context=code_context,
-            finding_categories=finding_categories,
+            finding_categories=cats_tuple,
             max_rules=max_rules,
+            allow_frappe=True,
+            tracks=frozenset({"quality", "security"}),
         )
-        _, mechanisms = _load_deep_audit_index()
         attached_mechanisms: set[str] = set()
         for rule in matched_rules:
-            rule_md = _compact_markdown(
-                _clean_review_lens(rule.body, allow_frappe=True),
-                max_chars=3_000,
-            )
+            cleaned_rule = _clean_review_lens(rule.body, allow_frappe=True)
+            rule_md = _compact_markdown(cleaned_rule, max_chars=3_000) if bounded else cleaned_rule
             blocks.append((f"deep-app-audit/{rule.rule_id}", rule_md))
             if (
                 mode != "reply"
                 and rule.mechanism
                 and rule.mechanism not in attached_mechanisms
-                and len(attached_mechanisms) < 2
-                and (budget_chars is None or budget_chars >= 24_000)
+                and (
+                    budget_chars is None
+                    or (len(attached_mechanisms) < 2 and budget_chars >= 24_000)
+                )
             ):
                 mech_body = mechanisms.get(rule.mechanism, "")
                 if mech_body:
                     attached_mechanisms.add(rule.mechanism)
+                    mech_clean = _clean_review_lens(mech_body, allow_frappe=True)
                     blocks.append(
                         (
                             f"deep-app-audit/{rule.mechanism}",
-                            _compact_markdown(mech_body, max_chars=2_200),
+                            _compact_markdown(mech_clean, max_chars=2_200)
+                            if bounded
+                            else mech_clean,
                         )
                     )
+    else:
+        # Run language-agnostic security scopes (`S-*`) even on non-Frappe repositories.
+        sec_cap: int | None = None if budget_chars is None else (2 if mode == "reply" else 4)
+        matched_sec = _select_audit_rules(
+            file_paths=file_paths,
+            code_context=code_context,
+            finding_categories=cats_tuple,
+            max_rules=sec_cap,
+            allow_frappe=False,
+            tracks=frozenset({"security"}),
+        )
+        for rule in matched_sec:
+            cleaned_rule = _clean_review_lens(rule.body, allow_frappe=False)
+            if cleaned_rule:
+                blocks.append(
+                    (
+                        f"deep-app-audit/{rule.rule_id}",
+                        _compact_markdown(cleaned_rule, max_chars=3_000)
+                        if bounded
+                        else cleaned_rule,
+                    )
+                )
 
     return blocks
 
@@ -552,6 +682,8 @@ def build_skills_context(
     code_context: str = "",
     finding_categories: Iterable[str] = (),
     budget_chars: int | None = None,
+    repo_root: Path | None = None,
+    extra_skills_dirs: Iterable[str | Path] = (),
 ) -> SkillSelection:
     """Build domain-matched skill instructions wrapped safely under `budget_chars`."""
     if budget_chars is not None and budget_chars < 600:
@@ -565,6 +697,8 @@ def build_skills_context(
         code_context=code_context,
         finding_categories=finding_categories,
         budget_chars=budget_chars,
+        repo_root=repo_root,
+        extra_skills_dirs=extra_skills_dirs,
     )
     if not blocks:
         return SkillSelection(skills_used=(), rendered_markdown="")

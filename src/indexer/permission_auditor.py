@@ -1121,6 +1121,20 @@ def _inspect_python_chunk(
         _check_frappe_call_sink(sub, cname, line_no, state)
         _check_general_python_call_sink(sub, cname, line_no, state)
 
+    from indexer.security_sinks import inspect_extended_security_chunk
+
+    ext_findings, ext_sinks = inspect_extended_security_chunk(
+        tree=tree,
+        chunk=chunk,
+        rel_file=rel_file,
+        sym=sym,
+        base_offset=base_offset,
+        is_whitelisted=is_whitelisted,
+        param_names=param_names,
+    )
+    state.findings.extend(ext_findings)
+    state.privileged_sinks.extend(ext_sinks)
+
     if allow_guest and not state.saw_guest_mutation_finding and not has_auth_guard:
         state.findings.append(
             {
@@ -1840,48 +1854,33 @@ def audit_repository_permissions_and_security(
     )
     findings.extend(escalations)
 
-    # Identify unreferenced private functions while honoring Frappe lifecycle, hooks, & overrides.
-    for unit in unit_list:
-        ast_chunk = unit.ast_chunk
-        if ast_chunk.node_kind in _CONTAINER_AST_KINDS or ast_chunk.has_syntax_error:
-            continue
-        rel_file = _rel_path(ast_chunk.file_path, root)
-        if _is_test_path(rel_file) or unit.scip_symbol is None:
-            continue
-        sym = ast_chunk.symbol_name
-        if not sym or sym.startswith("__") or sym in ("main",):
-            continue
-        if (
-            unit.unit_id in whitelisted_uids
-            or sym in _FRAPPE_LIFECYCLE_METHODS
-            or sym in hooks_spec.hooked_symbols
-            or any(h.endswith(f".{sym}") for h in hooks_spec.hooked_dotted)
-        ):
-            continue
-        uri = unit.scip_symbol.symbol_uri
-        if uri not in cpg.graph:
-            continue
-        incoming_calls = [
-            1
-            for _, _, data in cpg.graph.in_edges(uri, data=True)
-            if str(data.get("kind", ""))
-            in (CPGEdgeKind.CALLS.value, CPGEdgeKind.FRAMEWORK_CALLS.value)
-        ]
-        if (
-            not incoming_calls
-            and (sym.startswith("_") and not sym.startswith("__"))
-            and (ast_chunk.line_end - ast_chunk.line_start + 1) >= 3
-        ):
-            findings.append(
-                {
-                    "severity": "INFO",
-                    "category": "DEAD_CODE",
-                    "file_path": rel_file,
-                    "line": ast_chunk.line_start,
-                    "symbol_name": sym,
-                    "message": f"Private function `{sym}` has 0 incoming CPG callers.",
-                }
-            )
+    # Audit dead code (AST + CPG), coding standards, module secrets, and HTML/JS XSS sinks.
+    from indexer.coding_standards_auditor import audit_coding_standards
+    from indexer.dead_code_analyzer import audit_dead_code
+    from indexer.security_sinks import scan_repo_file_security
+
+    findings.extend(
+        audit_dead_code(
+            repo_root=root,
+            units=unit_list,
+            cpg=cpg,
+            frappe_lifecycle_methods=_FRAPPE_LIFECYCLE_METHODS,
+            hooked_symbols=hooks_spec.hooked_symbols,
+            hooked_dotted=hooks_spec.hooked_dotted,
+            whitelisted_uids=whitelisted_uids,
+            is_test_path_fn=_is_test_path,
+            rel_path_fn=_rel_path,
+        )
+    )
+    findings.extend(
+        audit_coding_standards(
+            repo_root=root,
+            units=unit_list,
+            is_test_path_fn=_is_test_path,
+            rel_path_fn=_rel_path,
+        )
+    )
+    findings.extend(scan_repo_file_security(root, is_test_path_fn=_is_test_path))
 
     return PermissionAuditResult(
         findings=findings,

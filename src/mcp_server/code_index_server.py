@@ -971,13 +971,22 @@ def audit_permissions(
     repo_path: str,
     bench_path: str | None = None,
     dep_apps: list[str] | None = None,
+    skills_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Gather unwanted permissions, Guest escalations, and security checks across a repo."""
+    """Gather security, dead-code, coding-standard, and permission findings across a repo."""
     from indexer.frappe_process import extract_frappe_process_graph
+    from pr_bot.skill_loader import build_skills_context
 
     target, dep_index = _resolve_mcp_frappe_context(
         repo_path, bench_path=bench_path, dep_apps=dep_apps
     )
+    resolved_skill_dirs: list[Path] = []
+    for raw_dir in skills_dirs or ():
+        sp = Path(raw_dir).expanduser().resolve()
+        if not _is_path_allowed(sp):
+            raise ValueError(f"Skills directory outside ASTRAEA_ALLOWED_ROOTS: {sp}")
+        resolved_skill_dirs.append(sp)
+
     is_frappe = bool(dep_index.hooks_by_app or dep_index.doctypes)
     proc_graph = (
         extract_frappe_process_graph(target, dep_index=dep_index) if is_frappe else None
@@ -988,11 +997,16 @@ def audit_permissions(
     with pipe._lock:
         scoped_units = []
         cached_summaries: dict[str, tuple[str, str]] = {}
+        file_paths_seen: list[str] = []
+        code_parts: list[str] = []
         for unit in pipe.store.units.values():
             try:
                 if Path(unit.ast_chunk.file_path).resolve().is_relative_to(target):
                     scoped_units.append(unit)
                     rel_u = _auditor_rel_path(unit.ast_chunk.file_path, target)
+                    file_paths_seen.append(rel_u)
+                    if len(code_parts) < 30:
+                        code_parts.append(unit.ast_chunk.source_text[:1000])
                     h_hash = compute_helper_content_hash(unit.ast_chunk, rel_u)
                     summary = pipe.store.get_symbol_summary(h_hash) or (
                         pipe.store.get_symbol_summary(unit.ast_chunk.chunk_id)
@@ -1010,12 +1024,24 @@ def audit_permissions(
             dep_index=dep_index if is_frappe else None,
             process_graph=proc_graph,
         )
+    skill_sel = build_skills_context(
+        "repo",
+        has_frappe=is_frappe
+        or any("frappe" in u.ast_chunk.source_text for u in scoped_units[:25]),
+        file_paths=file_paths_seen + [str(f.get("file_path", "")) for f in audit_res.findings],
+        code_context="\n".join(code_parts),
+        finding_categories=[str(f.get("category", "")) for f in audit_res.findings],
+        budget_chars=None,
+        repo_root=target,
+        extra_skills_dirs=resolved_skill_dirs,
+    )
     return _truncate_to_token_budget(
         {
             "repo_path": str(target),
             "total_findings": len(audit_res.findings),
             "high_count": sum(1 for f in audit_res.findings if f.get("severity") == "HIGH"),
             "medium_count": sum(1 for f in audit_res.findings if f.get("severity") == "MEDIUM"),
+            "active_skills": list(skill_sel.skills_used),
             "dependency_apps": dep_index.to_metadata_summary() if is_frappe else [],
             "witness_paths": audit_res.witness_paths,
             "permission_inventory": audit_res.inventory,
