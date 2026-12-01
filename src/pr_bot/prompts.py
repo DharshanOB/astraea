@@ -701,6 +701,56 @@ def build_review_prompt(
             if remaining is not None:
                 remaining = max(0, remaining - cc_used)
 
+    proc_items: list[str] = []
+    ext_deps = [
+        d for d in (getattr(report, "dependency_apps", None) or []) if not d.get("is_custom")
+    ]
+    if ext_deps:
+        proc_items.append(
+            "- **Resolved Dependent Apps:** "
+            + ", ".join(f"`{_sanitize_md_inline(d['name'])}`" for d in ext_deps)
+        )
+    for ov in (getattr(report, "cross_app_overrides", None) or [])[:15]:
+        base_ov = [m for m in (ov.get("methods") or ()) if m.get("overrides_base")]
+        if ov.get("doctype") or ov.get("override"):
+            methods_str = ", ".join(
+                f"{m['method']}({'super' if m['calls_super'] else 'NO super'})"
+                for m in base_ov[:6]
+            )
+            ov_target = _sanitize_md_inline(ov.get("doctype") or ov.get("target", ""))
+            proc_items.append(
+                f"- **{ov.get('hook_kind', 'override')}** `{ov_target}` "
+                f"via `{_sanitize_md_inline(ov.get('override', ''))}`"
+                + (f" [{methods_str}]" if methods_str else "")
+            )
+    proc_diff = getattr(report, "process_diff", None) or {}
+    for chg in (proc_diff.get("added") or [])[:12]:
+        proc_items.append(
+            f"- `[ADDED FLOW]` `{_sanitize_md_inline(chg.get('from', ''))}` -> "
+            f"`{_sanitize_md_inline(chg.get('to', ''))}` "
+            f"({chg.get('kind', '')} in `{_sanitize_md_inline(chg.get('source', ''))}`)"
+        )
+    proc_summary = getattr(report, "process_summary", None) or {}
+    for cyc in (proc_summary.get("cycles") or [])[:8]:
+        raw_members = cyc.get("members") or cyc.get("member_nodes") or []
+        proc_items.append(
+            f"- **Cycle `{_sanitize_md_inline(cyc.get('cycle_id', ''))}`** "
+            f"({cyc.get('title', '')}): "
+            + " -> ".join(_sanitize_md_inline(m) for m in raw_members[:6])
+        )
+    if proc_items:
+        proc_budget = _take_budget(remaining, 0.12, total_budget)
+        proc_sec, proc_used = _pack_section_items(
+            "### Business Process & Cross-App Context",
+            proc_items,
+            proc_budget,
+            sep="\n",
+        )
+        if proc_sec:
+            sections.append(proc_sec)
+            if remaining is not None:
+                remaining = max(0, remaining - proc_used)
+
     has_native = _uses_compiler_lowering(report, diff_text)
     has_frappe = _has_frappe_context(report, diff_text)
     is_pr = hasattr(report, "changed_functions")

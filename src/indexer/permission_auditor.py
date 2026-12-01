@@ -1699,8 +1699,13 @@ def audit_repository_permissions_and_security(
     cpg: SemanticCPGBuilder,
     symbol_to_unit: dict[str, str],
     cached_summaries: dict[str, tuple[str, str]] | None = None,
+    *,
+    dep_index: Any = None,
+    process_graph: Any = None,
 ) -> PermissionAuditResult:
     """Run 4-stage Frappe & security audit across ASTs, DocType JSONs, hooks, and CPG."""
+    from indexer.frappe_cross_app import apply_cross_app_and_process_audit
+
     root = repo_root.resolve()
     unit_list = list(units)
     units_by_uid = {u.unit_id: u for u in unit_list}
@@ -1716,6 +1721,16 @@ def audit_repository_permissions_and_security(
 
     # Stage 1: Inject synthetic Frappe lifecycle, doc_events, and override edges into CPG.
     _inject_frappe_framework_edges(unit_list, hooks_spec, cpg)
+    findings.extend(
+        apply_cross_app_and_process_audit(
+            repo_root=root,
+            units=unit_list,
+            cpg=cpg,
+            doctype_perms=doctype_perms,
+            dep_index=dep_index,
+            process_graph=process_graph,
+        )
+    )
 
     wf_findings, wf_inv = _scan_workflow_and_container_permissions(root)
     findings.extend(wf_findings)

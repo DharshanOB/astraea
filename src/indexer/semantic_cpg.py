@@ -238,6 +238,64 @@ class SemanticCPGBuilder:
 
         return results
 
+    def register_virtual_node(
+        self,
+        uri: str,
+        *,
+        display_name: str,
+        kind: str,
+        file_path: str = "",
+        line_start: int = 1,
+        documentation: str = "",
+    ) -> SCIPSymbolNode:
+        """Register or return a synthetic CPG symbol node (e.g. DocType or dep method)."""
+        if uri in self.symbols:
+            return self.symbols[uri]
+        node = SCIPSymbolNode(
+            symbol_uri=uri,
+            display_name=display_name,
+            kind=kind,
+            file_path=file_path,
+            line_start=max(1, line_start),
+            line_end=max(1, line_start),
+            documentation=documentation,
+        )
+        self._register_symbol(node)
+        return node
+
+    def add_semantic_edge(
+        self,
+        source_id: str,
+        target_id: str,
+        kind: CPGEdgeKind,
+        *,
+        line: int | None = None,
+        metadata: dict[str, str] | None = None,
+        confidence: str = "confirmed",
+        evidence: str = "",
+    ) -> None:
+        """Insert a deduplicated typed edge between two registered CPG nodes."""
+        if source_id not in self.graph or target_id not in self.graph:
+            return
+        meta = metadata or {}
+        for _, existing_dst, data in self.graph.out_edges(source_id, data=True):
+            if (
+                existing_dst == target_id
+                and data.get("kind") == kind.value
+                and data.get("evidence") == evidence
+                and data.get("metadata") == meta
+            ):
+                return
+        self._add_edge(
+            source_id,
+            target_id,
+            kind,
+            line=line,
+            metadata=meta,
+            confidence=confidence,
+            evidence=evidence,
+        )
+
     def _register_symbol(self, node: SCIPSymbolNode) -> None:
         self.symbols[node.symbol_uri] = node
         self.graph.add_node(

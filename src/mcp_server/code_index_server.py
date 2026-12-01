@@ -847,12 +847,23 @@ def _get_pipeline() -> CodeIndexPipeline:
 
 @mcp.tool()
 def index_workspace(
-    repo_path: str, compile_commands_path: str | None = None, incremental: bool = True
+    repo_path: str,
+    compile_commands_path: str | None = None,
+    incremental: bool = True,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
 ) -> dict[str, Any]:
     """Index a repository across AST, SCIP/CPG, LLVM IR, and disassembled Machine Code."""
-    return _get_pipeline().index_workspace(
+    result = _get_pipeline().index_workspace(
         repo_path, compile_commands_path, incremental=incremental
     )
+    if bench_path is not None or dep_apps is not None:
+        _, dep_index = _resolve_mcp_frappe_context(
+            repo_path, bench_path=bench_path, dep_apps=dep_apps
+        )
+        result["dependency_apps"] = dep_index.to_metadata_summary()
+        result["indexed_dependency_doctypes"] = len(dep_index.doctypes)
+    return result
 
 
 @mcp.tool()
@@ -913,14 +924,65 @@ def get_index_health() -> dict[str, Any]:
         }
 
 
-@mcp.tool()
-def audit_permissions(repo_path: str) -> dict[str, Any]:
-    """Gather unwanted permissions, Guest escalations, and security checks across a repo."""
+def _resolve_mcp_frappe_context(
+    repo_path: str,
+    *,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+) -> tuple[Path, Any]:
+    """Validate workspace/bench/dependency paths and build DependencyAppIndex."""
+    from indexer.frappe_deps import resolve_frappe_dependencies
+
     target = Path(repo_path).resolve()
     if not _is_path_allowed(target):
         raise ValueError(f"Repository path outside ASTRAEA_ALLOWED_ROOTS: {target}")
     if not target.is_dir():
         raise FileNotFoundError(f"Repository directory does not exist: {target}")
+
+    b_path: Path | None = None
+    if bench_path:
+        b_path = Path(bench_path).expanduser().resolve()
+        if not _is_path_allowed(b_path):
+            raise ValueError(f"Bench path outside ASTRAEA_ALLOWED_ROOTS: {b_path}")
+
+    d_apps: list[Path] | None = None
+    if dep_apps:
+        d_apps = []
+        for raw in dep_apps:
+            dp = Path(raw).expanduser().resolve()
+            if not _is_path_allowed(dp):
+                raise ValueError(f"Dependency app path outside ASTRAEA_ALLOWED_ROOTS: {dp}")
+            d_apps.append(dp)
+
+    dep_index = resolve_frappe_dependencies(
+        target,
+        bench_path=b_path,
+        dep_apps=d_apps,
+        fetch_deps=False,
+    )
+    dep_index.apps = [
+        app for app in dep_index.apps if _is_path_allowed(Path(app.root).resolve())
+    ]
+    return target, dep_index
+
+
+@mcp.tool()
+def audit_permissions(
+    repo_path: str,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+) -> dict[str, Any]:
+    """Gather unwanted permissions, Guest escalations, and security checks across a repo."""
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    target, dep_index = _resolve_mcp_frappe_context(
+        repo_path, bench_path=bench_path, dep_apps=dep_apps
+    )
+    is_frappe = bool(dep_index.hooks_by_app or dep_index.doctypes)
+    proc_graph = (
+        extract_frappe_process_graph(target, dep_index=dep_index) if is_frappe else None
+    )
+
     pipe = _get_pipeline()
     pipe.index_workspace(target, incremental=True)
     with pipe._lock:
@@ -945,6 +1007,8 @@ def audit_permissions(repo_path: str) -> dict[str, Any]:
             pipe.cpg,
             pipe.symbol_to_unit,
             cached_summaries=cached_summaries,
+            dep_index=dep_index if is_frappe else None,
+            process_graph=proc_graph,
         )
     return _truncate_to_token_budget(
         {
@@ -952,9 +1016,176 @@ def audit_permissions(repo_path: str) -> dict[str, Any]:
             "total_findings": len(audit_res.findings),
             "high_count": sum(1 for f in audit_res.findings if f.get("severity") == "HIGH"),
             "medium_count": sum(1 for f in audit_res.findings if f.get("severity") == "MEDIUM"),
+            "dependency_apps": dep_index.to_metadata_summary() if is_frappe else [],
             "witness_paths": audit_res.witness_paths,
             "permission_inventory": audit_res.inventory,
             "findings": audit_res.findings,
+        }
+    )
+
+
+@mcp.tool()
+def extract_process_flows(
+    repo_path: str,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+    cycle_id: str | None = None,
+) -> dict[str, Any]:
+    """Extract static business-process DocType flows, cycles, and Mermaid graph."""
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    target, dep_index = _resolve_mcp_frappe_context(
+        repo_path, bench_path=bench_path, dep_apps=dep_apps
+    )
+    graph = extract_frappe_process_graph(target, dep_index=dep_index)
+    summary = graph.to_summary_dict()
+    return _truncate_to_token_budget(
+        {
+            "repo_path": str(target),
+            "dependency_apps": dep_index.to_metadata_summary(),
+            **summary,
+            "mermaid": graph.to_mermaid(cycle_id=cycle_id),
+            "transitions": [
+                {
+                    "from": t.from_node,
+                    "to": t.to_node,
+                    "kind": t.kind,
+                    "method": t.method,
+                    "app": t.app,
+                    "source": f"{t.source_file}:{t.source_line}",
+                    "link_field": t.link_field,
+                    "link_child_doctype": t.link_child_doctype,
+                    "requires_submitted": t.requires_submitted,
+                    "is_custom_app": t.is_custom_app,
+                    "is_dynamic": t.is_dynamic,
+                    "overridden_by": t.overridden_by,
+                }
+                for t in graph.transitions
+            ],
+        }
+    )
+
+
+@mcp.tool()
+def trace_doctype_lifecycle(
+    doctype: str,
+    repo_path: str,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+) -> dict[str, Any]:
+    """Inspect a Frappe DocType's process links, permissions, hooks, overrides, and workflow."""
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    target, dep_index = _resolve_mcp_frappe_context(
+        repo_path, bench_path=bench_path, dep_apps=dep_apps
+    )
+    graph = extract_frappe_process_graph(target, dep_index=dep_index)
+    meta = dep_index.get_doctype(doctype)
+    node = graph.nodes.get(doctype)
+    inbound, outbound = graph.transitions_for_node(doctype)
+
+    hooks_touching: list[dict[str, Any]] = []
+    for app_name, hb in dep_index.hooks_by_app.items():
+        if doctype in hb.doc_events:
+            hooks_touching.append(
+                {"app": app_name, "kind": "doc_events", "events": hb.doc_events[doctype]}
+            )
+        if doctype in hb.override_doctype_class:
+            hooks_touching.append(
+                {
+                    "app": app_name,
+                    "kind": "override_doctype_class",
+                    "target": hb.override_doctype_class[doctype],
+                }
+            )
+        if doctype in hb.extend_doctype_class:
+            hooks_touching.append(
+                {
+                    "app": app_name,
+                    "kind": "extend_doctype_class",
+                    "targets": hb.extend_doctype_class[doctype],
+                }
+            )
+
+    def _fmt_t(tr: Any) -> dict[str, Any]:
+        return {
+            "from": tr.from_node,
+            "to": tr.to_node,
+            "kind": tr.kind,
+            "method": tr.method,
+            "link_field": tr.link_field,
+            "source": f"{tr.source_file}:{tr.source_line}",
+            "is_custom_app": tr.is_custom_app,
+        }
+
+    return _truncate_to_token_budget(
+        {
+            "doctype": doctype,
+            "app": meta.app if meta else (node.app if node else ""),
+            "controller_dotted": meta.controller_dotted if meta else "",
+            "controller_rel_path": meta.controller_rel_path if meta else "",
+            "is_submittable": meta.is_submittable if meta else False,
+            "istable": meta.istable if meta else False,
+            "lane": node.lane if node else "Unassigned",
+            "roles": node.roles if node else [],
+            "link_fields": meta.link_fields if meta else {},
+            "child_tables": meta.child_tables if meta else {},
+            "hooks": hooks_touching,
+            "setting_gates": [
+                {
+                    "settings_doctype": g.settings_doctype,
+                    "fieldname": g.fieldname,
+                    "effect": g.effect,
+                    "from": g.from_node,
+                    "to": g.to_node,
+                    "label": g.plain_label,
+                }
+                for g in graph.setting_gates
+                if g.to_node == doctype or g.from_node == doctype
+            ],
+            "workflow": (
+                {
+                    "name": node.workflow.name,
+                    "states": node.workflow.states,
+                    "transitions": [
+                        {
+                            "state": r.state,
+                            "action": r.action,
+                            "next_state": r.next_state,
+                            "allowed": r.allowed_role,
+                            "condition": r.condition,
+                        }
+                        for r in node.workflow.transitions
+                    ],
+                }
+                if node and node.workflow
+                else None
+            ),
+            "inbound_transitions": [_fmt_t(t) for t in inbound],
+            "outbound_transitions": [_fmt_t(t) for t in outbound],
+        }
+    )
+
+
+@mcp.tool()
+def inspect_cross_app_overrides(
+    repo_path: str,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compare custom app overrides against dependent base controller methods."""
+    from indexer.frappe_cross_app import inspect_cross_app_overrides_data
+
+    target, dep_index = _resolve_mcp_frappe_context(
+        repo_path, bench_path=bench_path, dep_apps=dep_apps
+    )
+    overrides = inspect_cross_app_overrides_data(dep_index)
+    return _truncate_to_token_budget(
+        {
+            "repo_path": str(target),
+            "dependency_apps": dep_index.to_metadata_summary(),
+            "override_count": len(overrides),
+            "overrides": overrides,
         }
     )
 

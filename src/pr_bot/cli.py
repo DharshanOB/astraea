@@ -16,6 +16,7 @@ from pr_bot.analyzer import (
     analyze_git_pr,
     analyze_repository,
     resolve_merge_base,
+    truncate_markdown_for_github,
     validate_git_ref,
 )
 from pr_bot.gemini_reviewer import (
@@ -63,6 +64,18 @@ def _read_file_snippet_from_git(
         start = max(1, line - context_lines)
         end = min(len(all_lines), line + context_lines)
     return "\n".join(f"{idx}: {all_lines[idx - 1]}" for idx in range(start, end + 1))
+
+
+def _parse_deps_map_args(entries: list[str] | None) -> dict[str, str | Path] | None:
+    if not entries:
+        return None
+    mapping: dict[str, str | Path] = {}
+    for raw in entries:
+        if "=" in raw:
+            name, path_str = raw.split("=", 1)
+            if name.strip() and path_str.strip():
+                mapping[name.strip()] = path_str.strip()
+    return mapping or None
 
 
 def _run_reply_mode(args: argparse.Namespace) -> int:
@@ -147,6 +160,10 @@ def _run_reply_mode(args: argparse.Namespace) -> int:
                 base_ref=base_ref,
                 head_ref=head_ref,
                 compile_commands_path=args.compile_commands,
+                bench_path=getattr(args, "bench", None),
+                dep_apps=getattr(args, "dep_app", None),
+                deps_map=_parse_deps_map_args(getattr(args, "deps_map", None)),
+                fetch_deps=bool(getattr(args, "fetch_deps", False)),
             )
         except Exception as exc:
             logger.warning("PR analysis skipped in reply mode (%s)", exc)
@@ -268,11 +285,41 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("ASTRAEA_STORAGE_DIR") or None,
         help="Optional persistent directory for Stage-4 SQLite helper cache.",
     )
+    parser.add_argument(
+        "--bench",
+        default=None,
+        help="Optional Frappe bench root/apps directory for resolving required_apps offline.",
+    )
+    parser.add_argument(
+        "--dep-app",
+        action="append",
+        default=None,
+        help="Explicit dependent app checkout directory (repeatable).",
+    )
+    parser.add_argument(
+        "--deps-map",
+        action="append",
+        default=None,
+        help="Explicit dependency mapping in APP=PATH form (repeatable).",
+    )
+    parser.add_argument(
+        "--fetch-deps",
+        action="store_true",
+        default=os.environ.get("ASTRAEA_FETCH_DEPS", "").lower() in ("1", "true", "yes"),
+        help="Shallow-clone missing required Frappe apps into ~/.cache/astraea/deps.",
+    )
+    parser.add_argument(
+        "--max-summary-chars",
+        type=int,
+        default=int(os.environ.get("ASTRAEA_MAX_SUMMARY_CHARS") or 0),
+        help="Optional character limit for --out-md (e.g., 60000 for GitHub PR comments).",
+    )
     args = parser.parse_args(argv)
 
     if args.mode == "reply":
         return _run_reply_mode(args)
 
+    parsed_deps_map = _parse_deps_map_args(args.deps_map)
     report: PRReviewReport | RepoReviewReport
     diff_text = ""
     if args.mode == "repo":
@@ -280,6 +327,10 @@ def main(argv: list[str] | None = None) -> int:
             repo_path=args.repo,
             compile_commands_path=args.compile_commands,
             baseline_path=args.baseline,
+            bench_path=args.bench,
+            dep_apps=args.dep_app,
+            deps_map=parsed_deps_map,
+            fetch_deps=args.fetch_deps,
         )
         if args.out_baseline:
             Path(args.out_baseline).write_text(
@@ -293,6 +344,10 @@ def main(argv: list[str] | None = None) -> int:
             base_ref=base_ref,
             head_ref=head_ref,
             compile_commands_path=args.compile_commands,
+            bench_path=args.bench,
+            dep_apps=args.dep_app,
+            deps_map=parsed_deps_map,
+            fetch_deps=args.fetch_deps,
         )
         repo_root = Path(args.repo).resolve()
         effective_base = resolve_merge_base(repo_root, base_ref, head_ref)
@@ -384,6 +439,17 @@ def main(argv: list[str] | None = None) -> int:
             if cache_store is not None:
                 cache_store.close()
 
+    if args.max_summary_chars > 0:
+        artifact_hint = (
+            f"See `{Path(args.out_deterministic_md).name}` or workflow artifacts for full details."
+            if args.out_deterministic_md
+            else "Download the workflow artifact for the full untruncated report."
+        )
+        markdown = truncate_markdown_for_github(
+            markdown,
+            args.max_summary_chars,
+            full_artifact_note=artifact_hint,
+        )
     Path(args.out_md).write_text(markdown, encoding="utf-8")
     if args.out_deterministic_md:
         Path(args.out_deterministic_md).write_text(deterministic_md, encoding="utf-8")

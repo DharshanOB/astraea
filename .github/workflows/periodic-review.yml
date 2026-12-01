@@ -73,10 +73,20 @@ jobs:
           restore-keys: |
             periodic-baseline-${{ github.ref_name }}-
 
+      - name: Restore Cached Frappe Dependency Index
+        if: ${{ vars.ASTRAEA_FETCH_DEPS == 'true' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/astraea
+          key: astraea-frappe-deps-${{ hashFiles('**/hooks.py', 'pyproject.toml') }}
+          restore-keys: |
+            astraea-frappe-deps-
+
       - name: Run Full-Repository Audit
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_GENAI_USE_VERTEXAI: ${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}
+          ASTRAEA_FETCH_DEPS: ${{ vars.ASTRAEA_FETCH_DEPS || 'false' }}
           GEMINI_MODEL: ${{ github.event.inputs.gemini_model || vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           GCP_LOCATION: ${{ vars.GCP_LOCATION || 'global' }}
@@ -109,6 +119,13 @@ jobs:
         with:
           path: .astraea_baseline.json
           key: periodic-baseline-${{ github.ref_name }}-${{ github.sha }}
+
+      - name: Save Frappe Dependency Cache
+        if: ${{ vars.ASTRAEA_FETCH_DEPS == 'true' && always() }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/astraea
+          key: astraea-frappe-deps-${{ hashFiles('**/hooks.py', 'pyproject.toml') }}
 
       - name: Upload Deterministic 4-Layer Review Artifact
         uses: actions/upload-artifact@v7

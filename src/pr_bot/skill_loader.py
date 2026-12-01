@@ -83,10 +83,14 @@ _CATEGORY_TO_RULE_IDS: dict[str, tuple[str, ...]] = {
     "PERMISSION_HOOK": ("S-A06", "Q-A28"),
     "SQL_INJECTION": ("S-B01", "S-B02", "S-B03"),
     "SECURITY_RISK": ("S-B07", "S-B08", "S-B09", "S-B10", "S-E01", "S-F01"),
+    "OVERRIDE_MISSING_SUPER": ("Q-K01", "Q-A02", "Q-A03"),
+    "BROKEN_HOOK_PATH": ("Q-A14", "Q-K02"),
+    "HOOK_SIGNATURE_MISMATCH": ("Q-A25", "Q-K02"),
 }
 
 _PATH_SIGNAL_BOOSTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("hooks.py", ("Q-A14", "Q-A24", "Q-A25")),
+    ("overrides", ("Q-K01", "Q-A02", "Q-A03", "Q-B01")),
     ("/report/", ("S-A13", "S-B01", "S-I01", "S-I03")),
     ("patches", ("Q-B11", "Q-B12", "Q-B13")),
     ("doctype/", ("S-A05", "Q-A17", "Q-A19", "S-P02")),

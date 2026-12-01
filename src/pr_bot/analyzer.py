@@ -13,6 +13,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from indexer.frappe_cross_app import inspect_cross_app_overrides_data
+from indexer.frappe_deps import DependencyAppIndex, resolve_frappe_dependencies
+from indexer.frappe_process import extract_frappe_process_graph
 from indexer.models import ASTChunkNode, CPGEdgeKind, IRStatus, Language, UnifiedCodeUnit
 from indexer.permission_auditor import (
     _iter_repo_files,
@@ -21,6 +24,7 @@ from indexer.permission_auditor import (
 from indexer.permission_auditor import (
     _rel_path as _auditor_rel_path,
 )
+from indexer.process_mining import ProcessGraph, diff_process_graphs
 from mcp_server.code_index_server import CodeIndexPipeline
 from storage.hybrid_store import compute_wl_ir_vector, cosine_similarity
 
@@ -292,6 +296,11 @@ class PRReviewReport(BaseModel):
     permission_inventory: list[dict[str, Any]] = Field(default_factory=list)
     witness_paths: list[dict[str, Any]] = Field(default_factory=list)
     candidate_helpers: list[dict[str, Any]] = Field(default_factory=list)
+    dependency_apps: list[dict[str, Any]] = Field(default_factory=list)
+    cross_app_overrides: list[dict[str, Any]] = Field(default_factory=list)
+    process_summary: dict[str, Any] = Field(default_factory=dict)
+    process_diff: dict[str, Any] = Field(default_factory=dict)
+    process_mermaid: str = ""
     findings: list[ReviewFinding] = Field(default_factory=list)
     changed_hunks: dict[str, list[tuple[int, int]]] = Field(default_factory=dict, exclude=True)
     indexed_file_lines: dict[str, int] = Field(default_factory=dict, exclude=True)
@@ -345,6 +354,14 @@ class PRReviewReport(BaseModel):
         _append_findings_markdown(lines, self.findings)
         _append_witness_paths_markdown(lines, self.witness_paths)
         _append_permission_inventory_markdown(lines, self.permission_inventory)
+        _append_process_markdown(
+            lines,
+            dependency_apps=self.dependency_apps,
+            cross_app_overrides=self.cross_app_overrides,
+            process_summary=self.process_summary,
+            process_diff=self.process_diff,
+            process_mermaid=self.process_mermaid,
+        )
 
         callers_edges = [
             (_sanitize_md_inline(fn.symbol_name), _sanitize_md_inline(caller))
@@ -389,6 +406,10 @@ class RepoReviewReport(BaseModel):
     permission_inventory: list[dict[str, Any]] = Field(default_factory=list)
     witness_paths: list[dict[str, Any]] = Field(default_factory=list)
     candidate_helpers: list[dict[str, Any]] = Field(default_factory=list)
+    dependency_apps: list[dict[str, Any]] = Field(default_factory=list)
+    cross_app_overrides: list[dict[str, Any]] = Field(default_factory=list)
+    process_summary: dict[str, Any] = Field(default_factory=dict)
+    process_mermaid: str = ""
     delta_summary: dict[str, Any] = Field(default_factory=dict)
     findings: list[ReviewFinding] = Field(default_factory=list)
     indexed_file_lines: dict[str, int] = Field(default_factory=dict, exclude=True)
@@ -428,6 +449,14 @@ class RepoReviewReport(BaseModel):
         _append_findings_markdown(lines, self.findings)
         _append_witness_paths_markdown(lines, self.witness_paths)
         _append_permission_inventory_markdown(lines, self.permission_inventory)
+        _append_process_markdown(
+            lines,
+            dependency_apps=self.dependency_apps,
+            cross_app_overrides=self.cross_app_overrides,
+            process_summary=self.process_summary,
+            process_diff=None,
+            process_mermaid=self.process_mermaid,
+        )
 
         if self.delta_summary:
             lines.extend(["### Changes Since Last Run", ""])
@@ -507,6 +536,258 @@ class RepoReviewReport(BaseModel):
                 lines.append(f"- `{safe_d_file}` (`{safe_d_sym}`): {safe_d_reason}")
             lines.extend(["", "</details>", ""])
         return "\n".join(lines)
+
+
+def _append_process_markdown(
+    lines: list[str],
+    *,
+    dependency_apps: list[dict[str, Any]],
+    cross_app_overrides: list[dict[str, Any]],
+    process_summary: dict[str, Any],
+    process_diff: dict[str, Any] | None,
+    process_mermaid: str,
+) -> None:
+    """Append dependent-app, override, and static business-process intelligence sections."""
+    ext_deps = [d for d in dependency_apps if not d.get("is_custom")]
+    if ext_deps:
+        dep_str = ", ".join(
+            f"`{_sanitize_md_inline(d['name'])}` ({d.get('source', 'local')})"
+            for d in ext_deps
+        )
+        lines.extend([f"**Dependent Frappe Apps:** {dep_str}", ""])
+
+    if cross_app_overrides:
+        lines.extend(
+            [
+                f"### Cross-App Class & Hook Overrides ({len(cross_app_overrides)})",
+                "",
+                "| Hook Kind | DocType / Target | Override | Methods Overridden | `super()` |",
+                "| :--- | :--- | :--- | :---: | :---: |",
+            ]
+        )
+        for ov in cross_app_overrides[:25]:
+            methods = ov.get("methods") or []
+            base_ov = [m for m in methods if m.get("overrides_base")]
+            if not base_ov:
+                super_cell = "n/a"
+            elif all(m.get("calls_super") for m in base_ov):
+                super_cell = "Yes"
+            else:
+                super_cell = "Missing"
+            target_lbl = str(ov.get("doctype") or ov.get("target") or "")
+            lines.append(
+                f"| `{_sanitize_md_inline(ov.get('hook_kind', ''))}` | "
+                f"`{_sanitize_md_inline(target_lbl)}` | "
+                f"`{_sanitize_md_inline(ov.get('override', ''))}` | "
+                f"{len(base_ov)} | {super_cell} |"
+            )
+        lines.append("")
+
+    if process_diff and (
+        process_diff.get("added")
+        or process_diff.get("removed")
+        or process_diff.get("modified")
+    ):
+        lines.extend(["### Business Process Flow Changes", ""])
+        affected = process_diff.get("affected_cycles") or []
+        if affected:
+            lines.append(
+                f"**Affected Cycles:** {', '.join(f'`{_sanitize_md_inline(c)}`' for c in affected)}"
+            )
+            lines.append("")
+        added = sorted(
+            process_diff.get("added") or [],
+            key=lambda x: (0 if x.get("is_custom_app") else 1, str(x.get("from", ""))),
+        )
+        removed = sorted(
+            process_diff.get("removed") or [],
+            key=lambda x: (0 if x.get("is_custom_app") else 1, str(x.get("from", ""))),
+        )
+        modified = process_diff.get("modified") or []
+        if process_diff.get("dependency_scope_changed"):
+            lines.append(
+                "> *(Dependent `required_apps` changed in this PR; showing custom-app process "
+                "changes to avoid base ERPNext/HRMS baseline noise.)*"
+            )
+            lines.append("")
+        lines.append(
+            f"- **Added Transitions:** {len(added)} | "
+            f"**Removed:** {len(removed)} | **Modified:** {len(modified)}"
+        )
+        for item in added[:20]:
+            src = _sanitize_md_inline(item.get("source", item.get("method", "")))
+            lines.append(
+                f"  - `[ADDED]` `{_sanitize_md_inline(item['from'])}` -> "
+                f"`{_sanitize_md_inline(item['to'])}` ({item['kind']}, `{src}`)"
+            )
+        for item in removed[:15]:
+            lines.append(
+                f"  - `[REMOVED]` `{_sanitize_md_inline(item['from'])}` -> "
+                f"`{_sanitize_md_inline(item['to'])}` ({item['kind']})"
+            )
+        lines.append("")
+
+    cycles = (process_summary or {}).get("cycles") or []
+    t_count = int((process_summary or {}).get("transition_count", 0) or 0)
+    if cycles or t_count > 0:
+        lines.extend(
+            [
+                "### Business Process Intelligence",
+                "",
+                f"**DocType Nodes:** {int(process_summary.get('node_count', 0))} | "
+                f"**Static Transitions:** {t_count} | "
+                f"**Discovered Cycles:** {len(cycles)}",
+                "",
+            ]
+        )
+        if cycles:
+            lines.extend(
+                [
+                    "| Cycle | Title | Anchor | Kind | Members |",
+                    "| :--- | :--- | :--- | :--- | :--- |",
+                ]
+            )
+            for cyc in cycles[:15]:
+                kind_lbl = "Emergent" if cyc.get("is_emergent") else "Standard"
+                raw_members = cyc.get("members") or cyc.get("member_nodes") or []
+                members = ", ".join(str(m) for m in raw_members[:8])
+                if len(raw_members) > 8:
+                    members += ", ..."
+                anchor_lbl = str(cyc.get("anchor") or cyc.get("anchor_node") or "")
+                lines.append(
+                    f"| `{_sanitize_md_inline(cyc.get('cycle_id', ''))}` | "
+                    f"{_sanitize_md_inline(cyc.get('title', ''))} | "
+                    f"`{_sanitize_md_inline(anchor_lbl)}` | "
+                    f"{kind_lbl} | {_sanitize_md_inline(members)} |"
+                )
+            lines.append("")
+
+    if process_mermaid:
+        mermaid_body = (
+            process_mermaid.strip()
+            if process_mermaid.lstrip().startswith("```")
+            else f"```mermaid\n{process_mermaid.strip()}\n```"
+        )
+        lines.extend(
+            [
+                "<details>",
+                "<summary>Show Business Process Flowchart (Mermaid)</summary>",
+                "",
+                mermaid_body,
+                "",
+                "</details>",
+                "",
+            ]
+        )
+
+
+def truncate_markdown_for_github(
+    markdown: str,
+    max_chars: int,
+    *,
+    full_artifact_note: str | None = None,
+) -> str:
+    """Cap Markdown length under GitHub's 65KB comment limit without broken tags or fences."""
+    if max_chars <= 0 or len(markdown) <= max_chars:
+        return markdown
+
+    note = (
+        f"\n\n> **Note:** Output capped at {max_chars} chars to fit GitHub's 65KB comment limit."
+    )
+    if full_artifact_note:
+        note = f"{note} {full_artifact_note}"
+
+    # Pass 1: collapse large optional blocks (<details> and INFO permission inventory) first.
+    trimmed = re.sub(
+        r"\n<details>\s*\n<summary>Show Business Process Flowchart.*?</details>\s*\n",
+        "\n> *(Process Mermaid flowchart omitted from summary comment due to size cap.)*\n\n",
+        markdown,
+        flags=re.DOTALL,
+    )
+    if len(trimmed) <= max_chars:
+        return trimmed
+
+    budget = max(500, max_chars - len(note) - 48)
+    sliced = trimmed[:budget]
+    nl = sliced.rfind("\n")
+    if nl > budget // 2:
+        sliced = sliced[:nl]
+
+    # Balance any unclosed triple-backtick fences and HTML details blocks.
+    if sliced.count("```") % 2 == 1:
+        sliced += "\n```"
+    open_details = sliced.count("<details>") - sliced.count("</details>")
+    if open_details > 0:
+        sliced += "\n</details>" * open_details
+
+    return f"{sliced.rstrip()}{note}\n"
+
+
+def _infer_local_bench_path(repo_root: Path) -> Path | None:
+    """Detect sibling Frappe apps directory when running locally inside a bench."""
+    for parent in (repo_root.parent, repo_root.parent / "apps"):
+        if not parent.is_dir():
+            continue
+        for child in parent.iterdir():
+            if child == repo_root or not child.is_dir():
+                continue
+            if (child / child.name / "hooks.py").is_file() or (child / "hooks.py").is_file():
+                return parent
+    return None
+
+
+def _resolve_frappe_analysis_context(
+    root: Path,
+    *,
+    bench_path: str | Path | None = None,
+    dep_apps: list[str | Path] | None = None,
+    deps_map: dict[str, str | Path] | None = None,
+    fetch_deps: bool = False,
+) -> tuple[DependencyAppIndex | None, ProcessGraph | None, list[dict[str, Any]]]:
+    b_path = Path(bench_path).expanduser() if bench_path else None
+    d_apps = [Path(p).expanduser() for p in dep_apps] if dep_apps else None
+    d_map = {str(k): Path(v).expanduser() for k, v in deps_map.items()} if deps_map else None
+    dep_index = resolve_frappe_dependencies(
+        root,
+        bench_path=b_path,
+        dep_apps=d_apps,
+        deps_map=d_map,
+        fetch_deps=fetch_deps,
+    )
+    if not dep_index.apps and not dep_index.hooks_by_app and not dep_index.doctypes:
+        return None, None, []
+    proc_graph = extract_frappe_process_graph(root, dep_index=dep_index)
+    overrides = inspect_cross_app_overrides_data(dep_index)
+    return dep_index, proc_graph, overrides
+
+
+def _merge_cross_app_ground_truth(
+    dep_index: DependencyAppIndex | None,
+    overrides: list[dict[str, Any]],
+    file_lines: dict[str, int],
+    symbols: set[str],
+) -> None:
+    if dep_index is None:
+        return
+    for ov in overrides:
+        for m in ov.get("methods") or ():
+            sym = str(m.get("method", "") or "")
+            if sym:
+                symbols.add(sym)
+            base_file = str(m.get("base_file", "") or "")
+            base_app = str(m.get("base_app", "") or "")
+            if base_file and base_app:
+                app = dep_index.get_app(base_app)
+                if app is not None:
+                    fpath = Path(app.root) / base_file
+                    if fpath.is_file():
+                        try:
+                            txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                            cnt = len(txt.splitlines())
+                            if cnt > 0:
+                                file_lines[base_file] = max(file_lines.get(base_file, 1), cnt)
+                        except OSError:
+                            pass
 
 
 def parse_unified_diff(diff_text: str) -> dict[str, list[tuple[int, int]]]:
@@ -829,6 +1110,11 @@ def analyze_pr_directories(
     head_ref: str = "head",
     compile_commands_path: Path | None = None,
     head_compile_commands_path: Path | None = None,
+    *,
+    bench_path: str | Path | None = None,
+    dep_apps: list[str | Path] | None = None,
+    deps_map: dict[str, str | Path] | None = None,
+    fetch_deps: bool = False,
 ) -> PRReviewReport:
     """Compare base_dir vs head_dir across all 4 layers for files/lines touched in diff_text."""
     changed_hunks = parse_unified_diff(diff_text)
@@ -1005,18 +1291,37 @@ def analyze_pr_directories(
         )
     )
 
+    base_dep_index, base_proc_graph, _ = _resolve_frappe_analysis_context(
+        base_dir,
+        bench_path=bench_path,
+        dep_apps=dep_apps,
+        deps_map=deps_map,
+        fetch_deps=fetch_deps,
+    )
+    head_dep_index, head_proc_graph, cross_app_overrides = _resolve_frappe_analysis_context(
+        head_dir,
+        bench_path=bench_path,
+        dep_apps=dep_apps,
+        deps_map=deps_map,
+        fetch_deps=fetch_deps,
+    )
+
     # Audit base vs head permissions & security risks so PR catches new Guest/bypass issues.
     base_perm_res = audit_repository_permissions_and_security(
         base_dir,
         base_pipe.store.units.values(),
         base_pipe.cpg,
         base_pipe.symbol_to_unit,
+        dep_index=base_dep_index,
+        process_graph=base_proc_graph,
     )
     head_perm_res = audit_repository_permissions_and_security(
         head_dir,
         head_pipe.store.units.values(),
         head_pipe.cpg,
         head_pipe.symbol_to_unit,
+        dep_index=head_dep_index,
+        process_graph=head_proc_graph,
     )
     base_perm_keys = {
         (f["category"], f["file_path"], f["symbol_name"], f["message"])
@@ -1027,13 +1332,52 @@ def analyze_pr_directories(
         for item in head_perm_res.inventory
         if item["file_path"] in changed_hunks or item.get("severity") == "HIGH"
     ]
+    new_global_risk_cats = frozenset(
+        {
+            "GUEST_PRIVILEGE_ESCALATION",
+            "BROKEN_HOOK_PATH",
+            "HOOK_SIGNATURE_MISMATCH",
+            "OVERRIDE_MISSING_SUPER",
+        }
+    )
     for item in head_perm_res.findings:
         perm_key = (item["category"], item["file_path"], item["symbol_name"], item["message"])
-        is_new_escalation = item["category"] == "GUEST_PRIVILEGE_ESCALATION"
-        if (item["file_path"] in changed_hunks or is_new_escalation) and (
+        is_new_global = item["category"] in new_global_risk_cats
+        if (item["file_path"] in changed_hunks or is_new_global) and (
             perm_key not in base_perm_keys
         ):
             findings.append(ReviewFinding(**item))
+
+    proc_diff_dict: dict[str, Any] = {}
+    if base_proc_graph is not None and head_proc_graph is not None:
+        dep_scope_changed = set(base_proc_graph.dependency_app_names) != set(
+            head_proc_graph.dependency_app_names
+        )
+        proc_diff = diff_process_graphs(base_proc_graph, head_proc_graph)
+        if dep_scope_changed:
+            proc_diff.added_transitions = [
+                t for t in proc_diff.added_transitions if t.is_custom_app
+            ]
+            proc_diff.removed_transitions = [
+                t for t in proc_diff.removed_transitions if t.is_custom_app
+            ]
+        if proc_diff.has_changes or dep_scope_changed:
+            proc_diff_dict = proc_diff.to_dict()
+            if dep_scope_changed:
+                proc_diff_dict["dependency_scope_changed"] = True
+    proc_summary = (
+        head_proc_graph.to_summary_dict()
+        if head_proc_graph is not None and head_proc_graph.transitions
+        else {}
+    )
+    proc_mermaid = (
+        head_proc_graph.to_mermaid()
+        if head_proc_graph is not None and head_proc_graph.transitions
+        else ""
+    )
+    dep_apps_summary = (
+        head_dep_index.to_metadata_summary() if head_dep_index is not None else []
+    )
 
     def _wp_sig(wp: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         return (
@@ -1064,13 +1408,16 @@ def analyze_pr_directories(
         pr_perm_inv + [f.model_dump() for f in findings],
         extra_files=list(changed_hunks.keys()),
     )
+    _merge_cross_app_ground_truth(
+        head_dep_index, cross_app_overrides, indexed_file_lines, indexed_symbols
+    )
     has_frappe_context = _detect_frappe_context(
         head_pipe,
         head_dir,
         pr_perm_inv,
         findings,
         extra_files=list(changed_hunks.keys()),
-    )
+    ) or bool(head_dep_index and (head_dep_index.hooks_by_app or head_dep_index.doctypes))
 
     return PRReviewReport(
         base_ref=base_ref,
@@ -1083,6 +1430,11 @@ def analyze_pr_directories(
         permission_inventory=pr_perm_inv,
         witness_paths=pr_witness_paths,
         candidate_helpers=pr_candidate_helpers,
+        dependency_apps=dep_apps_summary,
+        cross_app_overrides=cross_app_overrides,
+        process_summary=proc_summary,
+        process_diff=proc_diff_dict,
+        process_mermaid=proc_mermaid,
         findings=findings,
         changed_hunks=changed_hunks,
         indexed_file_lines=indexed_file_lines,
@@ -1147,11 +1499,21 @@ def analyze_git_pr(
     base_ref: str = "HEAD~1",
     head_ref: str = "HEAD",
     compile_commands_path: str | Path | None = None,
+    *,
+    bench_path: str | Path | None = None,
+    dep_apps: list[str | Path] | None = None,
+    deps_map: dict[str, str | Path] | None = None,
+    fetch_deps: bool = False,
 ) -> PRReviewReport:
     """Run base-vs-head 4-layer PR analysis using isolated git worktrees."""
     base_ref = validate_git_ref(base_ref)
     head_ref = validate_git_ref(head_ref)
     repo = Path(repo_path).resolve()
+    effective_bench = (
+        bench_path
+        if bench_path is not None
+        else (_infer_local_bench_path(repo) if not dep_apps and not deps_map else None)
+    )
     effective_base = resolve_merge_base(repo, base_ref, head_ref)
     diff_proc = subprocess.run(
         ["git", "-C", str(repo), "diff", "-U0", effective_base, head_ref],
@@ -1186,6 +1548,10 @@ def analyze_git_pr(
                 head_ref=head_ref,
                 compile_commands_path=base_cc,
                 head_compile_commands_path=head_cc,
+                bench_path=effective_bench,
+                dep_apps=dep_apps,
+                deps_map=deps_map,
+                fetch_deps=fetch_deps,
             )
         finally:
             for wt_path in added_worktrees:
@@ -1283,6 +1649,11 @@ def analyze_repository(
     complexity_threshold: int = 15,
     clone_threshold: float = 0.94,
     baseline_path: str | Path | None = None,
+    *,
+    bench_path: str | Path | None = None,
+    dep_apps: list[str | Path] | None = None,
+    deps_map: dict[str, str | Path] | None = None,
+    fetch_deps: bool = False,
 ) -> RepoReviewReport:
     """Run a full-repository audit for periodic or manual reviews."""
     root = Path(repo_path).resolve()
@@ -1415,11 +1786,20 @@ def analyze_repository(
 
     clone_clusters = _cluster_clones(clone_pairs)
 
+    dep_index, proc_graph, cross_app_overrides = _resolve_frappe_analysis_context(
+        root,
+        bench_path=bench_path,
+        dep_apps=dep_apps,
+        deps_map=deps_map,
+        fetch_deps=fetch_deps,
+    )
     perm_res = audit_repository_permissions_and_security(
         root,
         pipe.store.units.values(),
         pipe.cpg,
         pipe.symbol_to_unit,
+        dep_index=dep_index,
+        process_graph=proc_graph,
     )
     for pf in perm_res.findings:
         findings.append(ReviewFinding(**pf))
@@ -1446,9 +1826,24 @@ def analyze_repository(
     indexed_file_lines, indexed_symbols = _collect_ground_truth(
         pipe, root, perm_res.inventory + perm_res.findings
     )
+    _merge_cross_app_ground_truth(
+        dep_index, cross_app_overrides, indexed_file_lines, indexed_symbols
+    )
     has_frappe_context = _detect_frappe_context(
         pipe, root, perm_res.inventory, findings
+    ) or bool(dep_index and (dep_index.hooks_by_app or dep_index.doctypes))
+
+    proc_summary = (
+        proc_graph.to_summary_dict()
+        if proc_graph is not None and proc_graph.transitions
+        else {}
     )
+    proc_mermaid = (
+        proc_graph.to_mermaid()
+        if proc_graph is not None and proc_graph.transitions
+        else ""
+    )
+    dep_apps_summary = dep_index.to_metadata_summary() if dep_index is not None else []
 
     return RepoReviewReport(
         repo_path=str(root),
@@ -1464,6 +1859,10 @@ def analyze_repository(
         permission_inventory=perm_res.inventory,
         witness_paths=perm_res.witness_paths,
         candidate_helpers=perm_res.candidate_helpers,
+        dependency_apps=dep_apps_summary,
+        cross_app_overrides=cross_app_overrides,
+        process_summary=proc_summary,
+        process_mermaid=proc_mermaid,
         delta_summary=delta_summary,
         findings=findings,
         indexed_file_lines=indexed_file_lines,
