@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from indexer.asset_filter import is_minified_or_built_asset
 from indexer.models import CPGEdgeKind, Language, UnifiedCodeUnit
 from indexer.semantic_cpg import SemanticCPGBuilder
 
@@ -502,8 +503,11 @@ def _collect_js_identifier_counts(root: Path) -> dict[str, int]:
                 continue
             fpath = Path(dirpath) / fname
             try:
+                rel = fpath.relative_to(root).as_posix()
+                if is_minified_or_built_asset(fpath, rel):
+                    continue
                 text = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            except (OSError, ValueError):
                 continue
             for tok in set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", text)):
                 counts[tok] = counts.get(tok, 0) + 1

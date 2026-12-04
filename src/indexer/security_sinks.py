@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from indexer.asset_filter import is_minified_or_built_asset
 from indexer.models import ASTChunkNode
 
 _UNSAFE_DESERIAL_CALLS: frozenset[str] = frozenset(
@@ -166,6 +167,8 @@ def scan_repo_file_security(
                     continue
                 rel = str(resolved.relative_to(resolved_root))
                 if is_test_path_fn is not None and is_test_path_fn(rel):
+                    continue
+                if is_minified_or_built_asset(resolved, rel):
                     continue
                 text = resolved.read_text(encoding="utf-8", errors="ignore")
             except (OSError, ValueError):

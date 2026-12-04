@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from indexer.asset_filter import is_minified_or_built_asset
 from indexer.ast_chunker import MAX_FILE_BYTES
 from indexer.models import (
     ASTChunkNode,
@@ -140,8 +141,11 @@ def _iter_repo_files(root: Path, *, include_dot_github: bool = False) -> Iterabl
             fpath = base / fname
             try:
                 if fpath.is_file() and fpath.stat().st_size <= MAX_FILE_BYTES:
+                    rel = fpath.relative_to(root).as_posix()
+                    if is_minified_or_built_asset(fpath, rel):
+                        continue
                     yield fpath
-            except OSError:
+            except (OSError, ValueError):
                 continue
 
 

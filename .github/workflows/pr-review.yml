@@ -116,6 +116,7 @@ jobs:
             --out-md pr_review_summary.md \
             --out-deterministic-md pr_4layer_report.md \
             --out-gemini-md pr_gemini_review.md \
+            --out-erd schema_erd.mmd \
             --out-comments pr_review_comments.json \
             "${extra_args[@]}"
           cat pr_review_summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -139,6 +140,14 @@ jobs:
         with:
           name: pr-gemini-detailed-review
           path: pr_gemini_review.md
+          retention-days: 30
+
+      - name: Upload PR Schema ERD Artifact
+        if: always() && hashFiles('schema_erd.mmd') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-schema-erd
+          path: schema_erd.mmd
           retention-days: 30
 
       - name: Post PR Summary & Inline Review Comments

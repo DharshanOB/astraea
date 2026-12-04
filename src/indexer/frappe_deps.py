@@ -45,6 +45,7 @@ STANDARD_APP_REPOS: dict[str, str] = {
     "insights": "https://github.com/frappe/insights.git",
     "builder": "https://github.com/frappe/builder.git",
     "drive": "https://github.com/frappe/drive.git",
+    "india_compliance": "https://github.com/resilient-tech/india-compliance.git",
 }
 
 _HOOK_DICT_LIST_VARS: frozenset[str] = frozenset(
@@ -1084,16 +1085,60 @@ def _is_valid_app_dir(path: Path, app_name: str) -> bool:
 
 
 def _collect_declared_required_apps(root: Path, hooks: HookBindings) -> list[str]:
-    reqs = list(hooks.required_apps)
+    import tomllib
+
+    reqs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_req(name: str) -> None:
+        norm = name.strip().lower().replace("-", "_")
+        if norm and norm not in seen:
+            seen.add(norm)
+            reqs.append(norm)
+
+    for app_name in hooks.required_apps:
+        _add_req(app_name)
+
     pyproj = root / "pyproject.toml"
-    if not reqs and pyproj.is_file():
+    if pyproj.is_file():
         try:
             text = pyproj.read_text(encoding="utf-8", errors="replace")
-            for std in ("frappe", "erpnext", "hrms"):
-                if re.search(rf'["\']{std}(?:[<>=!~].*)?["\']', text) and std not in reqs:
-                    reqs.append(std)
         except OSError:
-            pass
+            text = ""
+        if text:
+            try:
+                data = tomllib.loads(text)
+            except tomllib.TOMLDecodeError:
+                data = {}
+            if isinstance(data, dict):
+                bench_deps = (
+                    data.get("tool", {}).get("bench", {}).get("frappe-dependencies", {})
+                )
+                if isinstance(bench_deps, dict):
+                    for dep_name in bench_deps:
+                        if isinstance(dep_name, str):
+                            _add_req(dep_name)
+                elif isinstance(bench_deps, list):
+                    for item in bench_deps:
+                        if isinstance(item, str):
+                            pkg = re.split(r"[<>=!~;\[\s]", item, maxsplit=1)[0]
+                            _add_req(pkg)
+
+                project_deps = data.get("project", {}).get("dependencies", [])
+                if isinstance(project_deps, list):
+                    for item in project_deps:
+                        if not isinstance(item, str):
+                            continue
+                        pkg = re.split(r"[<>=!~;\[\s]", item, maxsplit=1)[0]
+                        norm = pkg.strip().lower().replace("-", "_")
+                        if norm in STANDARD_APP_REPOS:
+                            _add_req(norm)
+
+            if not isinstance(data, dict) or not data:
+                for std in STANDARD_APP_REPOS:
+                    escaped = re.escape(std).replace("_", "[-_]")
+                    if re.search(rf'["\']{escaped}(?:[<>=!~;\[\s].*)?["\']', text, re.I):
+                        _add_req(std)
     return reqs
 
 

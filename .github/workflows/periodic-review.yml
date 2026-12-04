@@ -109,6 +109,7 @@ jobs:
             --out-md repo_review_report.md \
             --out-deterministic-md deterministic_4layer_report.md \
             --out-gemini-md gemini_review_report.md \
+            --out-erd schema_erd.mmd \
             --out-comments repo_review_comments.json \
             "${extra_args[@]}"
           cat repo_review_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -139,4 +140,12 @@ jobs:
         with:
           name: periodic-gemini-detailed-review
           path: gemini_review_report.md
+          retention-days: 30
+
+      - name: Upload Schema ERD Artifact
+        if: always() && hashFiles('schema_erd.mmd') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: periodic-schema-erd
+          path: schema_erd.mmd
           retention-days: 30

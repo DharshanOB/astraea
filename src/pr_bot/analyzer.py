@@ -13,11 +13,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from indexer.asset_filter import is_minified_or_built_asset
 from indexer.frappe_cross_app import inspect_cross_app_overrides_data
 from indexer.frappe_deps import DependencyAppIndex, resolve_frappe_dependencies
 from indexer.frappe_process import extract_frappe_process_graph
 from indexer.models import ASTChunkNode, CPGEdgeKind, IRStatus, Language, UnifiedCodeUnit
 from indexer.permission_auditor import (
+    _is_test_path,
     _iter_repo_files,
     audit_repository_permissions_and_security,
 )
@@ -25,6 +27,7 @@ from indexer.permission_auditor import (
     _rel_path as _auditor_rel_path,
 )
 from indexer.process_mining import ProcessGraph, diff_process_graphs
+from indexer.schema_erd import SchemaGraph, extract_schema_graph
 from mcp_server.code_index_server import CodeIndexPipeline
 from pr_bot.skill_loader import build_skills_context
 from storage.hybrid_store import compute_wl_ir_vector, cosine_similarity
@@ -302,6 +305,11 @@ class PRReviewReport(BaseModel):
     process_summary: dict[str, Any] = Field(default_factory=dict)
     process_diff: dict[str, Any] = Field(default_factory=dict)
     process_mermaid: str = ""
+    schema_summary: dict[str, Any] = Field(default_factory=dict)
+    schema_erd: str = ""
+    schema_module_erds: dict[str, str] = Field(default_factory=dict)
+    schema_full_mmd: str = Field(default="", exclude=True)
+    schema_prompt_summary: str = Field(default="", exclude=True)
     active_skills: list[str] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
     changed_hunks: dict[str, list[tuple[int, int]]] = Field(default_factory=dict, exclude=True)
@@ -366,6 +374,12 @@ class PRReviewReport(BaseModel):
             process_diff=self.process_diff,
             process_mermaid=self.process_mermaid,
         )
+        _append_schema_erd_markdown(
+            lines,
+            schema_summary=self.schema_summary,
+            schema_erd=self.schema_erd,
+            schema_module_erds=self.schema_module_erds,
+        )
         if self.active_skills:
             skills_str = ", ".join(f"`{_sanitize_md_inline(s)}`" for s in self.active_skills)
             lines.extend(
@@ -419,6 +433,11 @@ class RepoReviewReport(BaseModel):
     cross_app_overrides: list[dict[str, Any]] = Field(default_factory=list)
     process_summary: dict[str, Any] = Field(default_factory=dict)
     process_mermaid: str = ""
+    schema_summary: dict[str, Any] = Field(default_factory=dict)
+    schema_erd: str = ""
+    schema_module_erds: dict[str, str] = Field(default_factory=dict)
+    schema_full_mmd: str = Field(default="", exclude=True)
+    schema_prompt_summary: str = Field(default="", exclude=True)
     active_skills: list[str] = Field(default_factory=list)
     delta_summary: dict[str, Any] = Field(default_factory=dict)
     findings: list[ReviewFinding] = Field(default_factory=list)
@@ -468,6 +487,12 @@ class RepoReviewReport(BaseModel):
             process_summary=self.process_summary,
             process_diff=None,
             process_mermaid=self.process_mermaid,
+        )
+        _append_schema_erd_markdown(
+            lines,
+            schema_summary=self.schema_summary,
+            schema_erd=self.schema_erd,
+            schema_module_erds=self.schema_module_erds,
         )
         if self.active_skills:
             skills_str = ", ".join(f"`{_sanitize_md_inline(s)}`" for s in self.active_skills)
@@ -698,6 +723,112 @@ def _append_process_markdown(
         )
 
 
+def _append_schema_erd_markdown(
+    lines: list[str],
+    *,
+    schema_summary: dict[str, Any],
+    schema_erd: str,
+    schema_module_erds: dict[str, str] | None = None,
+) -> None:
+    entity_count = int(schema_summary.get("entity_count", 0) or 0)
+    if entity_count <= 0 and not schema_erd:
+        return
+    sources = ", ".join(str(s) for s in (schema_summary.get("sources_detected") or [])) or "static"
+    rel_count = int(schema_summary.get("relation_count", 0) or 0)
+    local_count = int(schema_summary.get("local_entity_count", entity_count) or 0)
+    ext_count = int(schema_summary.get("external_entity_count", 0) or 0)
+    lines.extend(
+        [
+            "### Schema & Entity-Relationship Diagram (ERD)",
+            "",
+            f"**Entities:** {entity_count} ({local_count} local, {ext_count} linked/external) | "
+            f"**Relationships:** {rel_count} | **Sources:** `{_sanitize_md_inline(sources)}`",
+            "",
+        ]
+    )
+    custom_entities = schema_summary.get("custom_field_entities") or []
+    if custom_entities:
+        custom_str = ", ".join(f"`{_sanitize_md_inline(e)}`" for e in custom_entities[:25])
+        if len(custom_entities) > 25:
+            custom_str += f" *(+{len(custom_entities) - 25} more)*"
+        lines.extend([f"**Extended via Custom Fields:** {custom_str}", ""])
+
+    if schema_erd:
+        erd_body = (
+            schema_erd.strip()
+            if schema_erd.lstrip().startswith("```")
+            else f"```mermaid\n{schema_erd.strip()}\n```"
+        )
+        lines.extend(
+            [
+                "<details>",
+                "<summary>Show Full-Stack Schema ERD (Mermaid)</summary>",
+                "",
+                erd_body,
+                "",
+                "</details>",
+                "",
+            ]
+        )
+    if schema_module_erds:
+        for mod_name, mod_mermaid in list(schema_module_erds.items())[:12]:
+            mod_body = (
+                mod_mermaid.strip()
+                if mod_mermaid.lstrip().startswith("```")
+                else f"```mermaid\n{mod_mermaid.strip()}\n```"
+            )
+            mod_label = _sanitize_md_inline(mod_name)
+            lines.extend(
+                [
+                    "<details>",
+                    f"<summary>Show Module ERD: {mod_label} (Mermaid)</summary>",
+                    "",
+                    mod_body,
+                    "",
+                    "</details>",
+                    "",
+                ]
+            )
+
+
+def _collect_pr_schema_focus_entities(
+    *,
+    schema_graph: SchemaGraph,
+    changed_files: list[str],
+    dep_index: DependencyAppIndex | None,
+    process_diff: dict[str, Any] | None = None,
+) -> set[str]:
+    """Identify schema entity names touched by a PR so ERDs focus on changed models + 1-hop."""
+    focus: set[str] = set()
+    changed_norm = {f.replace("\\", "/").lstrip("./") for f in changed_files}
+    if dep_index is not None:
+        for dt_meta in dep_index.doctypes.values():
+            if (
+                dt_meta.json_path in changed_norm
+                or dt_meta.controller_rel_path in changed_norm
+            ):
+                focus.add(dt_meta.name)
+
+    for rel in changed_norm:
+        base_stem = Path(rel).stem.lower()
+        for ent_name, ent in schema_graph.entities.items():
+            if ent.source_file and ent.source_file.replace("\\", "/") == rel:
+                focus.add(ent_name)
+                continue
+            ent_snake = re.sub(r"[^a-z0-9]+", "_", ent_name.lower()).strip("_")
+            if base_stem and base_stem == ent_snake:
+                focus.add(ent_name)
+
+    if process_diff:
+        for bucket in ("added", "removed", "modified"):
+            for item in process_diff.get(bucket) or []:
+                for k in ("from", "to"):
+                    val = str(item.get(k) or "").strip()
+                    if val and val in schema_graph.entities:
+                        focus.add(val)
+    return focus
+
+
 def truncate_markdown_for_github(
     markdown: str,
     max_chars: int,
@@ -714,10 +845,11 @@ def truncate_markdown_for_github(
     if full_artifact_note:
         note = f"{note} {full_artifact_note}"
 
-    # Pass 1: collapse large optional blocks (<details> and INFO permission inventory) first.
+    # Pass 1: collapse large optional blocks (<details> flowcharts/ERDs) first.
     trimmed = re.sub(
-        r"\n<details>\s*\n<summary>Show Business Process Flowchart.*?</details>\s*\n",
-        "\n> *(Process Mermaid flowchart omitted from summary comment due to size cap.)*\n\n",
+        r"\n<details>\s*\n<summary>Show (?:Business Process Flowchart"
+        r"|Full-Stack Schema ERD|Module ERD:).*?</details>\s*\n",
+        "\n> *(Mermaid diagram omitted from summary comment due to GitHub comment size cap.)*\n\n",
         markdown,
         flags=re.DOTALL,
     )
@@ -1453,6 +1585,29 @@ def analyze_pr_directories(
         extra_skills_dirs=resolved_skill_dirs,
     )
 
+    schema_graph: SchemaGraph = extract_schema_graph(head_dir, dep_index=head_dep_index)
+    focus_entities = _collect_pr_schema_focus_entities(
+        schema_graph=schema_graph,
+        changed_files=list(changed_hunks.keys()),
+        dep_index=head_dep_index,
+        process_diff=proc_diff_dict,
+    )
+    schema_summary = schema_graph.to_summary_dict()
+    schema_erd = schema_graph.to_mermaid(
+        focus_entities=focus_entities or None,
+        include_1hop=True,
+        max_entities=60,
+    )
+    schema_module_erds = (
+        schema_graph.to_module_mermaids()
+        if len(schema_graph.entities) > 60
+        else {}
+    )
+    schema_full_mmd = schema_graph.to_full_mmd(focus_entities=focus_entities or None)
+    schema_prompt_summary = schema_graph.to_prompt_summary(
+        focus_entities=focus_entities or None
+    )
+
     return PRReviewReport(
         base_ref=base_ref,
         head_ref=head_ref,
@@ -1469,6 +1624,11 @@ def analyze_pr_directories(
         process_summary=proc_summary,
         process_diff=proc_diff_dict,
         process_mermaid=proc_mermaid,
+        schema_summary=schema_summary,
+        schema_erd=schema_erd,
+        schema_module_erds=schema_module_erds,
+        schema_full_mmd=schema_full_mmd,
+        schema_prompt_summary=schema_prompt_summary,
         active_skills=list(skill_sel.skills_used),
         findings=findings,
         changed_hunks=changed_hunks,
@@ -1744,7 +1904,15 @@ def analyze_repository(
             )
             callers = len({str(s["source"]) for s in slices})
 
-        if not is_container and (ast.cyclomatic_complexity >= complexity_threshold or callers >= 3):
+        is_non_prod = _is_test_path(rel) or is_minified_or_built_asset(
+            Path(ast.file_path), rel
+        )
+
+        if (
+            not is_container
+            and not is_non_prod
+            and (ast.cyclomatic_complexity >= complexity_threshold or callers >= 3)
+        ):
             hotspot_candidates.append(
                 {
                     "unit": unit,
@@ -1764,7 +1932,11 @@ def analyze_repository(
                     "callers": callers,
                 }
             )
-        if not is_container and ast.cyclomatic_complexity >= complexity_threshold:
+        if (
+            not is_container
+            and not is_non_prod
+            and ast.cyclomatic_complexity >= complexity_threshold
+        ):
             severity = (
                 "HIGH"
                 if (ast.cyclomatic_complexity >= 25 or callers >= 10)
@@ -1796,7 +1968,7 @@ def analyze_repository(
             )
 
         line_span = ast.line_end - ast.line_start + 1
-        if is_container or line_span < 3 or len(ast.lexical_tokens) < 4:
+        if is_container or is_non_prod or line_span < 3 or len(ast.lexical_tokens) < 4:
             continue
         modality = "ir_structural" if unit.ir_status == IRStatus.OK else "ast_dense"
         for cid, score in pipe.store.find_clones(
@@ -1816,6 +1988,10 @@ def analyze_repository(
                 continue
             other_name = other_ast.symbol_name or "<anonymous>"
             other_rel = _rel_path(other_ast.file_path, root)
+            if _is_test_path(other_rel) or is_minified_or_built_asset(
+                Path(other_ast.file_path), other_rel
+            ):
+                continue
             src_label = f"{rel}::{sym_name}"
             dst_label = f"{other_rel}::{other_name}"
             if other.unit_id == unit.unit_id or src_label == dst_label:
@@ -1903,6 +2079,17 @@ def analyze_repository(
         extra_skills_dirs=resolved_skill_dirs,
     )
 
+    schema_graph: SchemaGraph = extract_schema_graph(root, dep_index=dep_index)
+    schema_summary = schema_graph.to_summary_dict()
+    schema_erd = schema_graph.to_mermaid(max_entities=60)
+    schema_module_erds = (
+        schema_graph.to_module_mermaids()
+        if len(schema_graph.entities) > 60
+        else {}
+    )
+    schema_full_mmd = schema_graph.to_full_mmd()
+    schema_prompt_summary = schema_graph.to_prompt_summary()
+
     return RepoReviewReport(
         repo_path=str(root),
         indexed_units=int(summary.get("indexed_units", 0)),
@@ -1921,6 +2108,11 @@ def analyze_repository(
         cross_app_overrides=cross_app_overrides,
         process_summary=proc_summary,
         process_mermaid=proc_mermaid,
+        schema_summary=schema_summary,
+        schema_erd=schema_erd,
+        schema_module_erds=schema_module_erds,
+        schema_full_mmd=schema_full_mmd,
+        schema_prompt_summary=schema_prompt_summary,
         active_skills=list(skill_sel.skills_used),
         delta_summary=delta_summary,
         findings=findings,

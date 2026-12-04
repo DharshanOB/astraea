@@ -157,7 +157,7 @@ def test_degraded_reason_sanitizes_compiler_source_echo(tmp_path: Path) -> None:
 
 
 def test_mcp_tools_registered() -> None:
-    """Verify all 10 MCP tools are registered on MCPServer."""
+    """Verify all 11 MCP tools are registered on MCPServer."""
     tool_names = {t.name for t in mcp._tool_manager.list_tools()}
     assert tool_names == {
         "index_workspace",
@@ -168,6 +168,7 @@ def test_mcp_tools_registered() -> None:
         "get_index_health",
         "audit_permissions",
         "extract_process_flows",
+        "extract_schema_erd",
         "trace_doctype_lifecycle",
         "inspect_cross_app_overrides",
     }

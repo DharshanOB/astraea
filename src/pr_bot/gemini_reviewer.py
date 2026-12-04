@@ -667,6 +667,25 @@ def _is_deadline_or_timeout_error(exc: Exception) -> bool:
     )
 
 
+def _is_context_limit_error(exc: Exception) -> bool:
+    """Return True when the API rejects the request for exceeding model token limits."""
+    code = getattr(exc, "code", None)
+    status_code = getattr(exc, "status_code", None)
+    msg = str(exc).upper()
+    if code == 400 or status_code == 400 or "INVALID_ARGUMENT" in msg:
+        return any(
+            needle in msg
+            for needle in (
+                "TOKEN",
+                "EXCEEDS THE MAXIMUM",
+                "CONTEXT LENGTH",
+                "TOO LONG",
+                "1048576",
+            )
+        )
+    return "INPUT TOKEN COUNT" in msg or "MAXIMUM NUMBER OF TOKENS" in msg
+
+
 def _generate_content_with_retry(
     client: Any,
     *,
@@ -1025,6 +1044,9 @@ _FALLBACK_COMPACT_PROMPT_TOKENS = 60_000
 _logger = logging.getLogger(__name__)
 
 
+_PROGRESSIVE_FALLBACK_BUDGETS: tuple[int, ...] = (500_000, 200_000, 60_000)
+
+
 def generate_vertex_gemini_review(
     report: PRReviewReport | RepoReviewReport,
     diff_text: str = "",
@@ -1105,17 +1127,27 @@ def generate_vertex_gemini_review(
     try:
         return _invoke_with_budget(max_prompt_tokens)
     except Exception as exc:
-        can_compact_retry = (
-            max_prompt_tokens is None or int(max_prompt_tokens) > _FALLBACK_COMPACT_PROMPT_TOKENS
-        )
-        if can_compact_retry and _is_deadline_or_timeout_error(exc):
+        if not (_is_deadline_or_timeout_error(exc) or _is_context_limit_error(exc)):
+            raise
+        last_exc: Exception = exc
+        for budget in _PROGRESSIVE_FALLBACK_BUDGETS:
+            if max_prompt_tokens is not None and int(max_prompt_tokens) <= budget:
+                continue
             _logger.warning(
-                "Gemini review timed out (%s); retrying with compact %d-token context.",
-                exc,
-                _FALLBACK_COMPACT_PROMPT_TOKENS,
+                "Gemini review failed (%s); retrying with compact %d-token context.",
+                last_exc,
+                budget,
             )
-            return _invoke_with_budget(_FALLBACK_COMPACT_PROMPT_TOKENS)
-        raise
+            try:
+                return _invoke_with_budget(budget)
+            except Exception as retry_exc:
+                last_exc = retry_exc
+                if not (
+                    _is_deadline_or_timeout_error(retry_exc)
+                    or _is_context_limit_error(retry_exc)
+                ):
+                    raise
+        raise last_exc from None
 
 
 def generate_pr_reply(

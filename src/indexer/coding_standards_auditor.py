@@ -9,6 +9,7 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from indexer.asset_filter import is_minified_or_built_asset
 from indexer.models import Language, UnifiedCodeUnit
 
 _SKIP_DIRS: frozenset[str] = frozenset(
@@ -115,7 +116,7 @@ def _check_oversized_files(repo_root: Path, is_test_path_fn: Any) -> list[dict[s
             except OSError:
                 continue
             rel = str(fpath.relative_to(repo_root))
-            if is_test_path_fn(rel):
+            if is_test_path_fn(rel) or is_minified_or_built_asset(fpath, rel):
                 continue
             try:
                 line_count = len(fpath.read_text(encoding="utf-8", errors="ignore").splitlines())

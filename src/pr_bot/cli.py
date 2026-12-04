@@ -252,6 +252,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the standalone detailed Gemini Markdown report.",
     )
     parser.add_argument(
+        "--out-erd",
+        default=None,
+        help="Optional output path for the full Mermaid schema erDiagram (.mmd).",
+    )
+    parser.add_argument(
         "--out-comments",
         default=None,
         help="Output inline comments JSON (defaults to pr_review_comments.json in pr mode).",
@@ -464,6 +469,9 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.out_deterministic_md).write_text(deterministic_md, encoding="utf-8")
     if args.out_gemini_md:
         Path(args.out_gemini_md).write_text(gemini_md, encoding="utf-8")
+    if args.out_erd:
+        erd_text = report.schema_full_mmd or report.schema_erd or ""
+        Path(args.out_erd).write_text(erd_text, encoding="utf-8")
     comments_out: str | None = (
         args.out_comments
         if args.mode == "repo"

@@ -249,6 +249,8 @@ def _is_path_allowed(target: Path) -> bool:
 
 def _iter_workspace_source_files(root: Path) -> list[tuple[Path, Path, Language]]:
     """Walk root, pruning hidden and ignored directories in-place before stat/resolve."""
+    from indexer.asset_filter import is_minified_or_built_asset
+
     found: list[tuple[Path, Path, Language]] = []
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         dirnames[:] = sorted(
@@ -268,7 +270,10 @@ def _iter_workspace_source_files(root: Path) -> list[tuple[Path, Path, Language]
                     continue
                 if not resolved_file.is_file() or resolved_file.stat().st_size > MAX_FILE_BYTES:
                     continue
-            except OSError:
+                rel_path = file_path.relative_to(root).as_posix()
+                if is_minified_or_built_asset(resolved_file, rel_path):
+                    continue
+            except (OSError, ValueError):
                 continue
             found.append((file_path, resolved_file, lang))
     return found
@@ -1046,6 +1051,32 @@ def audit_permissions(
             "witness_paths": audit_res.witness_paths,
             "permission_inventory": audit_res.inventory,
             "findings": audit_res.findings,
+        }
+    )
+
+
+@mcp.tool()
+def extract_schema_erd(
+    repo_path: str,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+    focus_entities: list[str] | None = None,
+) -> dict[str, Any]:
+    """Extract multi-source schema entities, relations, and Mermaid erDiagram."""
+    from indexer.schema_erd import extract_schema_graph
+
+    target, dep_index = _resolve_mcp_frappe_context(
+        repo_path, bench_path=bench_path, dep_apps=dep_apps
+    )
+    graph = extract_schema_graph(target, dep_index=dep_index)
+    focus = set(focus_entities) if focus_entities else None
+    return _truncate_to_token_budget(
+        {
+            "repo_path": str(target),
+            "summary": graph.to_summary_dict(),
+            "mermaid": graph.to_mermaid(focus_entities=focus, include_1hop=True),
+            "module_mermaids": graph.to_module_mermaids(),
+            "full_mmd": graph.to_full_mmd(focus_entities=focus),
         }
     )
 

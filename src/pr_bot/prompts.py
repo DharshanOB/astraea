@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from pr_bot.analyzer import PRReviewReport, RepoReviewReport
 
 DEFAULT_PROMPT_TOKEN_BUDGET: int | None = None
+MODEL_SAFE_INPUT_TOKENS: int = 850_000
 _CHARS_PER_TOKEN = 4
 
 INLINE_COMMENTS_START = "<!-- astraea-inline-comments:start -->"
@@ -326,6 +327,7 @@ def build_system_instruction(
         "witness paths",
         "dead code & coding standards",
         "permission & security checks",
+        "schema/ERD integrity",
     ]
     if has_native_lowering:
         signal_parts.extend(["LLVM SSA IR similarity", "machine-code basic blocks"])
@@ -757,6 +759,21 @@ def build_review_prompt(
             if remaining is not None:
                 remaining = max(0, remaining - proc_used)
 
+    schema_prompt_summary = str(getattr(report, "schema_prompt_summary", "") or "").strip()
+    if schema_prompt_summary:
+        schema_budget = _take_budget(remaining, 0.10, total_budget)
+        schema_lines = schema_prompt_summary.splitlines()
+        schema_sec, schema_used = _pack_section_items(
+            "### Schema & Entity-Relationship Overview (ERD)",
+            schema_lines,
+            schema_budget,
+            sep="\n",
+        )
+        if schema_sec:
+            sections.append(schema_sec)
+            if remaining is not None:
+                remaining = max(0, remaining - schema_used)
+
     has_native = _uses_compiler_lowering(report, diff_text)
     has_frappe = _has_frappe_context(report, diff_text)
     is_pr = hasattr(report, "changed_functions")
@@ -827,7 +844,16 @@ def build_review_prompt(
             "(exhaustive P0 Security, P1 Complexity/Decomposition, and P2 Clone Consolidation "
             "items with concrete helper/module designs—not limited to 3 items)\n"
         )
-    return "\n\n".join(sections)
+    prompt_text = "\n\n".join(sections)
+    safe_char_limit = MODEL_SAFE_INPUT_TOKENS * _CHARS_PER_TOKEN
+    if max_prompt_tokens is None and len(prompt_text) > safe_char_limit:
+        return build_review_prompt(
+            report,
+            diff_text=diff_text,
+            max_prompt_tokens=MODEL_SAFE_INPUT_TOKENS,
+            max_diff_chars=max_diff_chars,
+        )
+    return prompt_text
 
 
 def build_pr_reply_prompt(
