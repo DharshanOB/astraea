@@ -257,6 +257,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the full Mermaid schema erDiagram (.mmd).",
     )
     parser.add_argument(
+        "--out-flow",
+        default=None,
+        help="Optional output path for the full Business Flow, Frappe Flow & Logic Markdown.",
+    )
+    parser.add_argument(
         "--out-comments",
         default=None,
         help="Output inline comments JSON (defaults to pr_review_comments.json in pr mode).",
@@ -472,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.out_erd:
         erd_text = report.schema_full_mmd or report.schema_erd or ""
         Path(args.out_erd).write_text(erd_text, encoding="utf-8")
+    if args.out_flow:
+        flow_text = report.business_flow_full_md or ""
+        Path(args.out_flow).write_text(flow_text, encoding="utf-8")
     comments_out: str | None = (
         args.out_comments
         if args.mode == "repo"

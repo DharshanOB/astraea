@@ -1056,6 +1056,43 @@ def audit_permissions(
 
 
 @mcp.tool()
+def extract_business_flows(
+    repo_path: str,
+    bench_path: str | None = None,
+    dep_apps: list[str] | None = None,
+    doctype: str | None = None,
+) -> dict[str, Any]:
+    """Extract end-to-end business flows, Frappe lifecycle hooks, workflows, and logic rules."""
+    from dataclasses import asdict
+
+    from indexer.business_flow import extract_business_flow
+
+    target, dep_index = _resolve_mcp_frappe_context(
+        repo_path, bench_path=bench_path, dep_apps=dep_apps
+    )
+    bf = extract_business_flow(target, dep_index=dep_index)
+    selected_flows = (
+        {doctype: bf.doctype_flows[doctype]}
+        if doctype and doctype in bf.doctype_flows
+        else bf.doctype_flows
+    )
+    return _truncate_to_token_budget(
+        {
+            "repo_path": str(target),
+            "summary": bf.to_summary_dict(),
+            "business_flow_mermaid": bf.to_business_flowchart_mermaid(),
+            "frappe_lifecycle_mermaid": bf.to_frappe_lifecycle_mermaid(),
+            "workflow_state_mermaids": bf.to_workflow_state_mermaids(),
+            "doctype_flows": {k: asdict(v) for k, v in list(selected_flows.items())[:25]},
+            "whitelisted_apis": [asdict(a) for a in bf.whitelisted_apis[:25]],
+            "scheduler_jobs": [asdict(j) for j in bf.scheduler_jobs[:15]],
+            "client_flows": [asdict(c) for c in bf.client_flows[:25]],
+            "markdown": bf.to_full_markdown(),
+        }
+    )
+
+
+@mcp.tool()
 def extract_schema_erd(
     repo_path: str,
     bench_path: str | None = None,

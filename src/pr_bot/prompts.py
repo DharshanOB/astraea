@@ -328,6 +328,11 @@ def build_system_instruction(
         "dead code & coding standards",
         "permission & security checks",
         "schema/ERD integrity",
+        (
+            "business flow, Frappe lifecycle & domain logic"
+            if has_frappe
+            else "business flow & domain logic"
+        ),
     ]
     if has_native_lowering:
         signal_parts.extend(["LLVM SSA IR similarity", "machine-code basic blocks"])
@@ -774,6 +779,21 @@ def build_review_prompt(
             if remaining is not None:
                 remaining = max(0, remaining - schema_used)
 
+    bf_prompt_summary = str(getattr(report, "business_flow_prompt_summary", "") or "").strip()
+    if bf_prompt_summary:
+        bf_budget = _take_budget(remaining, 0.14, total_budget)
+        bf_lines = bf_prompt_summary.splitlines()
+        bf_sec, bf_used = _pack_section_items(
+            "### Full Business Flow, Frappe Lifecycle & Extracted Logic",
+            bf_lines,
+            bf_budget,
+            sep="\n",
+        )
+        if bf_sec:
+            sections.append(bf_sec)
+            if remaining is not None:
+                remaining = max(0, remaining - bf_used)
+
     has_native = _uses_compiler_lowering(report, diff_text)
     has_frappe = _has_frappe_context(report, diff_text)
     is_pr = hasattr(report, "changed_functions")
@@ -803,12 +823,15 @@ def build_review_prompt(
             if has_frappe
             else "root cause, authorization/input validation, data-flow safety, and security risks"
         )
+        flow_clause = (
+            "business-flow & Frappe lifecycle impact, " if bf_prompt_summary else ""
+        )
         arch_focus = (
-            "function-by-function review of touched code, compiler/bytecode lowering "
+            f"function-by-function review of touched code, {flow_clause}compiler/bytecode lowering "
             "regressions, CPG callers/callees impact, dead code, coding standards, and edge cases"
             if has_native
-            else "function-by-function review of touched code, CPG callers/callees impact, "
-            "dead code, coding standards, correctness, and edge cases"
+            else f"function-by-function review of touched code, {flow_clause}CPG callers/callees "
+            "impact, dead code, coding standards, correctness, and edge cases"
         )
         sections.append(
             "Provide:\n"
@@ -829,21 +852,42 @@ def build_review_prompt(
             if has_frappe
             else "every inspected security risk, injection/unsafe sink, and permission check"
         )
-        sections.append(
-            "Provide:\n"
-            "Write a detailed standalone technical audit report covering:\n"
-            "1. **Executive Risk Assessment** "
-            "(overall posture, top hotspots, security risks & baseline deltas)\n"
-            "2. **Detailed Security & Privilege Walkthrough** "
-            "(deep root-cause analysis, concrete attack scenarios, and triage of false "
-            f"positives vs real risks for {sec_focus} with exact `file:line` citations)\n"
-            "3. **Detailed Complexity, Concurrency & Blast-Radius Findings** "
-            "(per-hotspot analysis from Top Hotspot Source Code covering branching, "
-            "transaction atomicity, and caller impact)\n"
-            "4. **Complete Multi-Tier Refactoring & Clone-Consolidation Plan** "
-            "(exhaustive P0 Security, P1 Complexity/Decomposition, and P2 Clone Consolidation "
-            "items with concrete helper/module designs—not limited to 3 items)\n"
-        )
+        if bf_prompt_summary:
+            sections.append(
+                "Provide:\n"
+                "Write a detailed standalone technical audit report covering:\n"
+                "1. **Executive Risk Assessment** "
+                "(overall posture, top hotspots, security risks & baseline deltas)\n"
+                "2. **Full Business Flow, Frappe Lifecycle & Domain Logic Architecture** "
+                "(plain-English end-to-end business walkthrough across stages/workflows, "
+                "Frappe `doc_events`/override/scheduler/JS-trigger execution flows, and core "
+                "validation rules & cross-DocType side effects with exact `file:line` citations)\n"
+                "3. **Detailed Security & Privilege Walkthrough** "
+                "(deep root-cause analysis, concrete attack scenarios, and triage of false "
+                f"positives vs real risks for {sec_focus} with exact `file:line` citations)\n"
+                "4. **Detailed Complexity, Concurrency & Blast-Radius Findings** "
+                "(per-hotspot analysis from Top Hotspot Source Code covering branching, "
+                "transaction atomicity, and caller impact)\n"
+                "5. **Complete Multi-Tier Refactoring & Clone-Consolidation Plan** "
+                "(exhaustive P0 Security, P1 Complexity/Decomposition, and P2 Clone Consolidation "
+                "items with concrete helper/module designs—not limited to 3 items)\n"
+            )
+        else:
+            sections.append(
+                "Provide:\n"
+                "Write a detailed standalone technical audit report covering:\n"
+                "1. **Executive Risk Assessment** "
+                "(overall posture, top hotspots, security risks & baseline deltas)\n"
+                "2. **Detailed Security & Privilege Walkthrough** "
+                "(deep root-cause analysis, concrete attack scenarios, and triage of false "
+                f"positives vs real risks for {sec_focus} with exact `file:line` citations)\n"
+                "3. **Detailed Complexity, Concurrency & Blast-Radius Findings** "
+                "(per-hotspot analysis from Top Hotspot Source Code covering branching, "
+                "transaction atomicity, and caller impact)\n"
+                "4. **Complete Multi-Tier Refactoring & Clone-Consolidation Plan** "
+                "(exhaustive P0 Security, P1 Complexity/Decomposition, and P2 Clone Consolidation "
+                "items with concrete helper/module designs—not limited to 3 items)\n"
+            )
     prompt_text = "\n\n".join(sections)
     safe_char_limit = MODEL_SAFE_INPUT_TOKENS * _CHARS_PER_TOKEN
     if max_prompt_tokens is None and len(prompt_text) > safe_char_limit:

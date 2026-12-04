@@ -74,6 +74,7 @@ class FrappeProcessExtractor:
     def extract(self) -> ProcessGraph:
         """Run all static extraction passes and return populated ProcessGraph."""
         self._scan_workflows()
+        self.graph.workflows = dict(self._workflows_by_doctype)
         self._register_doctype_nodes()
         self._index_hooks_and_overrides()
         self._scan_python_flows()
@@ -153,8 +154,117 @@ class FrappeProcessExtractor:
         tree = _safe_parse(text, py_path)
         if tree is None:
             return
-        env = _collect_simple_env(tree)
-        # Support patterns like `SPEC_TRANSITIONS = [...]`, `document_type = "..."`
+        env: dict[str, Any] = _collect_simple_env(tree)
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.value is not None
+            ):
+                val = _ast_eval_permissive(stmt.value, env)
+                if val is not None:
+                    env[stmt.target.id] = val
+
+        # 1) Multi-workflow tuple-spec pattern inside setup functions or module globals:
+        #    specs = (("Workflow Name", "DocType", "state_field", STATES, TRANSITIONS), ...)
+        local_vals: list[Any] = list(env.values())
+        for fn_node in tree.body:
+            if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            fn_env = dict(env)
+            for sub in ast.walk(fn_node):
+                if isinstance(sub, ast.Assign) and len(sub.targets) == 1:
+                    if isinstance(sub.targets[0], ast.Name):
+                        val = _ast_eval_permissive(sub.value, fn_env)
+                        if val is not None:
+                            fn_env[sub.targets[0].id] = val
+                            local_vals.append(val)
+                elif (
+                    isinstance(sub, ast.AnnAssign)
+                    and isinstance(sub.target, ast.Name)
+                    and sub.value is not None
+                ):
+                    val = _ast_eval_permissive(sub.value, fn_env)
+                    if val is not None:
+                        fn_env[sub.target.id] = val
+                        local_vals.append(val)
+                elif isinstance(sub, ast.Call) and len(sub.args) >= 5:
+                    arg_tuple = tuple(_ast_eval_permissive(a, fn_env) for a in sub.args[:5])
+                    local_vals.append([arg_tuple])
+
+        for candidate in local_vals:
+            if not isinstance(candidate, (list, tuple)):
+                continue
+            for item in candidate:
+                if not isinstance(item, (list, tuple)) or len(item) < 5:
+                    continue
+                wf_name, dt_name, _state_field, states_seq, trans_seq = item[:5]
+                if (
+                    not isinstance(wf_name, str)
+                    or not isinstance(dt_name, str)
+                    or not isinstance(trans_seq, (list, tuple))
+                    or not trans_seq
+                ):
+                    continue
+                parsed_states: list[str] = []
+                if isinstance(states_seq, (list, tuple)):
+                    for st in states_seq:
+                        if isinstance(st, (list, tuple)) and st and isinstance(st[0], str):
+                            parsed_states.append(st[0])
+                        elif isinstance(st, dict) and st.get("state"):
+                            parsed_states.append(str(st["state"]))
+                        elif isinstance(st, str):
+                            parsed_states.append(st)
+                parsed_rules: list[WorkflowTransitionRule] = []
+                for tr in trans_seq:
+                    if isinstance(tr, dict):
+                        cond = str(tr.get("condition", "") or "").strip()
+                        pf, pop, pv = _parse_workflow_condition(cond)
+                        parsed_rules.append(
+                            WorkflowTransitionRule(
+                                state=str(tr.get("state", "") or ""),
+                                action=str(tr.get("action", "") or ""),
+                                next_state=str(tr.get("next_state", "") or ""),
+                                allowed_role=str(tr.get("allowed", "") or ""),
+                                condition=cond,
+                                machine_checkable=pf is not None,
+                                parsed_field=pf,
+                                parsed_op=pop,
+                                parsed_value=pv,
+                            )
+                        )
+                    elif isinstance(tr, (list, tuple)) and len(tr) >= 4:
+                        st_from, action_lbl, st_to, allowed_raw = tr[:4]
+                        if not (isinstance(st_from, str) and isinstance(action_lbl, str)):
+                            continue
+                        if isinstance(allowed_raw, (list, tuple)):
+                            allowed_str = ", ".join(str(r) for r in allowed_raw if r)
+                        else:
+                            allowed_str = str(allowed_raw or "")
+                        cond = str(tr[4] or "").strip() if len(tr) > 4 else ""
+                        pf, pop, pv = _parse_workflow_condition(cond)
+                        parsed_rules.append(
+                            WorkflowTransitionRule(
+                                state=st_from,
+                                action=action_lbl,
+                                next_state=str(st_to or ""),
+                                allowed_role=allowed_str,
+                                condition=cond,
+                                machine_checkable=pf is not None,
+                                parsed_field=pf,
+                                parsed_op=pop,
+                                parsed_value=pv,
+                            )
+                        )
+                if parsed_rules:
+                    self._workflows_by_doctype[dt_name] = WorkflowSpec(
+                        name=wf_name,
+                        doctype=dt_name,
+                        states=parsed_states,
+                        transitions=parsed_rules,
+                    )
+
+        # 2) Legacy single-DocType dict-list pattern: `SPEC_TRANSITIONS = [...]`
         doc_type = _find_doc_type_hint(tree, env)
         raw_trans = None
         raw_states = None

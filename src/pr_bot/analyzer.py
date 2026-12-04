@@ -14,6 +14,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from indexer.asset_filter import is_minified_or_built_asset
+from indexer.business_flow import BusinessFlowReport, extract_business_flow
 from indexer.frappe_cross_app import inspect_cross_app_overrides_data
 from indexer.frappe_deps import DependencyAppIndex, resolve_frappe_dependencies
 from indexer.frappe_process import extract_frappe_process_graph
@@ -310,6 +311,12 @@ class PRReviewReport(BaseModel):
     schema_module_erds: dict[str, str] = Field(default_factory=dict)
     schema_full_mmd: str = Field(default="", exclude=True)
     schema_prompt_summary: str = Field(default="", exclude=True)
+    business_flow_summary: dict[str, Any] = Field(default_factory=dict)
+    business_flow_mermaid: str = ""
+    frappe_lifecycle_mermaid: str = ""
+    workflow_state_mermaids: dict[str, str] = Field(default_factory=dict)
+    business_flow_full_md: str = Field(default="", exclude=True)
+    business_flow_prompt_summary: str = Field(default="", exclude=True)
     active_skills: list[str] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
     changed_hunks: dict[str, list[tuple[int, int]]] = Field(default_factory=dict, exclude=True)
@@ -380,6 +387,13 @@ class PRReviewReport(BaseModel):
             schema_erd=self.schema_erd,
             schema_module_erds=self.schema_module_erds,
         )
+        _append_business_flow_markdown(
+            lines,
+            business_flow_summary=self.business_flow_summary,
+            business_flow_mermaid=self.business_flow_mermaid,
+            frappe_lifecycle_mermaid=self.frappe_lifecycle_mermaid,
+            workflow_state_mermaids=self.workflow_state_mermaids,
+        )
         if self.active_skills:
             skills_str = ", ".join(f"`{_sanitize_md_inline(s)}`" for s in self.active_skills)
             lines.extend(
@@ -438,6 +452,12 @@ class RepoReviewReport(BaseModel):
     schema_module_erds: dict[str, str] = Field(default_factory=dict)
     schema_full_mmd: str = Field(default="", exclude=True)
     schema_prompt_summary: str = Field(default="", exclude=True)
+    business_flow_summary: dict[str, Any] = Field(default_factory=dict)
+    business_flow_mermaid: str = ""
+    frappe_lifecycle_mermaid: str = ""
+    workflow_state_mermaids: dict[str, str] = Field(default_factory=dict)
+    business_flow_full_md: str = Field(default="", exclude=True)
+    business_flow_prompt_summary: str = Field(default="", exclude=True)
     active_skills: list[str] = Field(default_factory=list)
     delta_summary: dict[str, Any] = Field(default_factory=dict)
     findings: list[ReviewFinding] = Field(default_factory=list)
@@ -493,6 +513,13 @@ class RepoReviewReport(BaseModel):
             schema_summary=self.schema_summary,
             schema_erd=self.schema_erd,
             schema_module_erds=self.schema_module_erds,
+        )
+        _append_business_flow_markdown(
+            lines,
+            business_flow_summary=self.business_flow_summary,
+            business_flow_mermaid=self.business_flow_mermaid,
+            frappe_lifecycle_mermaid=self.frappe_lifecycle_mermaid,
+            workflow_state_mermaids=self.workflow_state_mermaids,
         )
         if self.active_skills:
             skills_str = ", ".join(f"`{_sanitize_md_inline(s)}`" for s in self.active_skills)
@@ -791,6 +818,94 @@ def _append_schema_erd_markdown(
             )
 
 
+def _append_business_flow_markdown(
+    lines: list[str],
+    *,
+    business_flow_summary: dict[str, Any],
+    business_flow_mermaid: str,
+    frappe_lifecycle_mermaid: str,
+    workflow_state_mermaids: dict[str, str] | None = None,
+) -> None:
+    dt_count = int(business_flow_summary.get("doctype_flow_count", 0) or 0)
+    wf_count = int(business_flow_summary.get("workflow_count", 0) or 0)
+    ep_count = int(business_flow_summary.get("service_entrypoint_count", 0) or 0)
+    rule_count = int(business_flow_summary.get("extracted_logic_rule_count", 0) or 0)
+    if (
+        dt_count <= 0
+        and wf_count <= 0
+        and ep_count <= 0
+        and not business_flow_mermaid
+        and not frappe_lifecycle_mermaid
+    ):
+        return
+
+    lines.extend(["### Full Business Flow, Frappe Lifecycle & Logic", ""])
+    if business_flow_summary.get("is_frappe"):
+        hook_count = int(business_flow_summary.get("doc_event_doctype_count", 0) or 0)
+        js_count = int(business_flow_summary.get("doctype_js_count", 0) or 0)
+        api_count = int(business_flow_summary.get("whitelisted_api_count", 0) or 0)
+        sched_count = int(business_flow_summary.get("scheduler_job_count", 0) or 0)
+        lines.extend(
+            [
+                f"**DocType Lifecycles:** {dt_count} | **Workflows:** {wf_count} | "
+                f"**`doc_events` DocTypes:** {hook_count} | **Client JS:** {js_count} | "
+                f"**Whitelisted APIs:** {api_count} | **Scheduler Jobs:** {sched_count} | "
+                f"**Extracted Logic Rules:** {rule_count}",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"**Service Entrypoints:** {ep_count} | **Extracted Logic Rules:** {rule_count}",
+                "",
+            ]
+        )
+
+    for summary_lbl, diagram in (
+        ("Show End-to-End Business Flow (Mermaid)", business_flow_mermaid),
+        ("Show Frappe Execution & Hook Flow (Mermaid)", frappe_lifecycle_mermaid),
+    ):
+        if not diagram:
+            continue
+        body = (
+            diagram.strip()
+            if diagram.lstrip().startswith("```")
+            else f"```mermaid\n{diagram.strip()}\n```"
+        )
+        lines.extend(
+            [
+                "<details>",
+                f"<summary>{summary_lbl}</summary>",
+                "",
+                body,
+                "",
+                "</details>",
+                "",
+            ]
+        )
+
+    if workflow_state_mermaids:
+        for wf_name, wf_diag in workflow_state_mermaids.items():
+            wf_body = (
+                wf_diag.strip()
+                if wf_diag.lstrip().startswith("```")
+                else f"```mermaid\n{wf_diag.strip()}\n```"
+            )
+            wf_label = _sanitize_md_inline(wf_name)
+            lines.extend(
+                [
+                    "<details>",
+                    f"<summary>Show Workflow State Machine: {wf_label} (Mermaid)</summary>",
+                    "",
+                    wf_body,
+                    "",
+                    "</details>",
+                    "",
+                ]
+            )
+
+
 def _collect_pr_schema_focus_entities(
     *,
     schema_graph: SchemaGraph,
@@ -848,7 +963,8 @@ def truncate_markdown_for_github(
     # Pass 1: collapse large optional blocks (<details> flowcharts/ERDs) first.
     trimmed = re.sub(
         r"\n<details>\s*\n<summary>Show (?:Business Process Flowchart"
-        r"|Full-Stack Schema ERD|Module ERD:).*?</details>\s*\n",
+        r"|Full-Stack Schema ERD|Module ERD:|End-to-End Business Flow"
+        r"|Frappe Execution & Hook Flow|Workflow State Machine:).*?</details>\s*\n",
         "\n> *(Mermaid diagram omitted from summary comment due to GitHub comment size cap.)*\n\n",
         markdown,
         flags=re.DOTALL,
@@ -1608,6 +1724,16 @@ def analyze_pr_directories(
         focus_entities=focus_entities or None
     )
 
+    bf_report: BusinessFlowReport = extract_business_flow(
+        head_dir, dep_index=head_dep_index, process_graph=head_proc_graph
+    )
+    bf_summary = bf_report.to_summary_dict()
+    bf_mermaid = bf_report.to_business_flowchart_mermaid()
+    bf_lifecycle_mermaid = bf_report.to_frappe_lifecycle_mermaid()
+    bf_wf_mermaids = bf_report.to_workflow_state_mermaids()
+    bf_full_md = bf_report.to_full_markdown()
+    bf_prompt_summary = bf_report.to_prompt_summary(focus_files=list(changed_hunks.keys()))
+
     return PRReviewReport(
         base_ref=base_ref,
         head_ref=head_ref,
@@ -1629,6 +1755,12 @@ def analyze_pr_directories(
         schema_module_erds=schema_module_erds,
         schema_full_mmd=schema_full_mmd,
         schema_prompt_summary=schema_prompt_summary,
+        business_flow_summary=bf_summary,
+        business_flow_mermaid=bf_mermaid,
+        frappe_lifecycle_mermaid=bf_lifecycle_mermaid,
+        workflow_state_mermaids=bf_wf_mermaids,
+        business_flow_full_md=bf_full_md,
+        business_flow_prompt_summary=bf_prompt_summary,
         active_skills=list(skill_sel.skills_used),
         findings=findings,
         changed_hunks=changed_hunks,
@@ -2090,6 +2222,16 @@ def analyze_repository(
     schema_full_mmd = schema_graph.to_full_mmd()
     schema_prompt_summary = schema_graph.to_prompt_summary()
 
+    bf_report: BusinessFlowReport = extract_business_flow(
+        root, dep_index=dep_index, process_graph=proc_graph
+    )
+    bf_summary = bf_report.to_summary_dict()
+    bf_mermaid = bf_report.to_business_flowchart_mermaid()
+    bf_lifecycle_mermaid = bf_report.to_frappe_lifecycle_mermaid()
+    bf_wf_mermaids = bf_report.to_workflow_state_mermaids()
+    bf_full_md = bf_report.to_full_markdown()
+    bf_prompt_summary = bf_report.to_prompt_summary()
+
     return RepoReviewReport(
         repo_path=str(root),
         indexed_units=int(summary.get("indexed_units", 0)),
@@ -2113,6 +2255,12 @@ def analyze_repository(
         schema_module_erds=schema_module_erds,
         schema_full_mmd=schema_full_mmd,
         schema_prompt_summary=schema_prompt_summary,
+        business_flow_summary=bf_summary,
+        business_flow_mermaid=bf_mermaid,
+        frappe_lifecycle_mermaid=bf_lifecycle_mermaid,
+        workflow_state_mermaids=bf_wf_mermaids,
+        business_flow_full_md=bf_full_md,
+        business_flow_prompt_summary=bf_prompt_summary,
         active_skills=list(skill_sel.skills_used),
         delta_summary=delta_summary,
         findings=findings,

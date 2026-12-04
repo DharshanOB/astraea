@@ -117,6 +117,7 @@ jobs:
             --out-deterministic-md pr_4layer_report.md \
             --out-gemini-md pr_gemini_review.md \
             --out-erd schema_erd.mmd \
+            --out-flow business_flow.md \
             --out-comments pr_review_comments.json \
             "${extra_args[@]}"
           cat pr_review_summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -148,6 +149,14 @@ jobs:
         with:
           name: pr-schema-erd
           path: schema_erd.mmd
+          retention-days: 30
+
+      - name: Upload PR Business Flow & Logic Artifact
+        if: always() && hashFiles('business_flow.md') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-business-flow
+          path: business_flow.md
           retention-days: 30
 
       - name: Post PR Summary & Inline Review Comments

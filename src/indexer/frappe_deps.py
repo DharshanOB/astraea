@@ -58,6 +58,8 @@ _HOOK_DICT_STR_VARS: frozenset[str] = frozenset(
         "override_doctype_dashboards",
         "permission_query_conditions",
         "has_permission",
+        "doctype_js",
+        "doctype_list_js",
     }
 )
 
@@ -134,6 +136,8 @@ class HookBindings(BaseModel):
     override_doctype_dashboards: dict[str, str] = Field(default_factory=dict)
     permission_query_conditions: dict[str, str] = Field(default_factory=dict)
     has_permission: dict[str, str] = Field(default_factory=dict)
+    doctype_js: dict[str, str] = Field(default_factory=dict)
+    doctype_list_js: dict[str, str] = Field(default_factory=dict)
     scheduler_events: dict[str, list[str]] = Field(default_factory=dict)
     after_install: list[str] = Field(default_factory=list)
     after_migrate: list[str] = Field(default_factory=list)
@@ -1196,7 +1200,12 @@ def _apply_hook_stmt(stmt: ast.stmt, env: dict[str, Any], bindings: HookBindings
         )
     elif var == "scheduler_events" and isinstance(val, dict):
         _extract_list_dict(
-            stmt.value, val, var, bindings.scheduler_events, bindings.hook_locations
+            stmt.value,
+            val,
+            var,
+            bindings.scheduler_events,
+            bindings.hook_locations,
+            flatten_nested_dicts=True,
         )
     elif var in ("after_install", "after_migrate"):
         items = (
@@ -1255,10 +1264,28 @@ def _extract_list_dict(
     kind: str,
     dest: dict[str, list[str]],
     locations: dict[str, int],
+    *,
+    flatten_nested_dicts: bool = False,
 ) -> None:
     line_map = _dict_key_lines(node)
     for k, v in val.items():
         if not isinstance(k, str):
+            continue
+        if flatten_nested_dicts and isinstance(v, dict):
+            ln = line_map.get(k, getattr(node, "lineno", 1))
+            for sub_k, sub_v in v.items():
+                sub_items = (
+                    [sub_v]
+                    if isinstance(sub_v, str)
+                    else [x for x in sub_v if isinstance(x, str)]
+                    if isinstance(sub_v, (list, tuple))
+                    else []
+                )
+                if sub_items:
+                    bucket_key = f"{k}:{sub_k}"
+                    dest[bucket_key] = sub_items
+                    for item in sub_items:
+                        locations[f"{kind}:{bucket_key}:{item}"] = ln
             continue
         items = (
             [v]

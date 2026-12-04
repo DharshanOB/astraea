@@ -389,6 +389,7 @@ class ProcessGraph:
     transitions: list[ProcessTransition] = field(default_factory=list)
     cycles: list[ProcessCycle] = field(default_factory=list)
     setting_gates: list[SettingGate] = field(default_factory=list)
+    workflows: dict[str, WorkflowSpec] = field(default_factory=dict)
     custom_app_names: list[str] = field(default_factory=list)
     dependency_app_names: list[str] = field(default_factory=list)
 
@@ -507,7 +508,13 @@ class ProcessGraph:
         self.cycles = cycles
         return cycles
 
-    def to_mermaid(self, *, cycle_id: str | None = None, max_edges: int = 30) -> str:
+    def to_mermaid(
+        self,
+        *,
+        cycle_id: str | None = None,
+        max_edges: int = 30,
+        include_all: bool = False,
+    ) -> str:
         """Render the process graph (or one selected cycle) as a Mermaid flowchart."""
         by_fp = {t.fingerprint: t for t in self.transitions}
         if cycle_id:
@@ -527,11 +534,26 @@ class ProcessGraph:
                     t.to_node,
                 ),
             )
-            edges = [
+            all_valid = [
                 t
                 for t in custom_first
                 if t.from_node not in (NEW_SENTINEL, "?") and t.to_node != "?"
             ]
+            if self.custom_app_names and not include_all:
+                custom_nodes = {nid for nid, n in self.nodes.items() if n.is_custom}
+                filtered = [
+                    t
+                    for t in all_valid
+                    if (t.is_custom_app or t.from_node in custom_nodes or t.to_node in custom_nodes)
+                    and not (
+                        t.from_node == t.to_node
+                        and not t.is_custom_app
+                        and t.kind in ("HandBuilt", "Amend")
+                    )
+                ]
+                edges = filtered if filtered else all_valid
+            else:
+                edges = all_valid
         if not edges:
             return ""
 
@@ -553,9 +575,14 @@ class ProcessGraph:
                 lines.append(f'    {nid}["{label}"]')
             src_id = _mermaid_node_id(t.from_node)
             dst_id = _mermaid_node_id(t.to_node)
-            edge_lbl = _sanitize_mermaid_text(
-                f"{t.kind}: {t.link_field}" if t.link_field else t.kind
-            )
+            short_method = t.method.rsplit(".", 1)[-1] if t.method else ""
+            if t.kind in ("HandBuilt", "HookTrigger", "WhitelistedAPI") and short_method:
+                base_lbl = f"{short_method} ({t.kind})"
+                if t.link_field:
+                    base_lbl = f"{base_lbl}: {t.link_field}"
+            else:
+                base_lbl = f"{t.kind}: {t.link_field}" if t.link_field else t.kind
+            edge_lbl = _sanitize_mermaid_text(base_lbl)
             arrow = "-.->" if t.is_custom_app else "-->"
             lines.append(f'    {src_id} {arrow}|"{edge_lbl}"| {dst_id}')
         lines.append("```")

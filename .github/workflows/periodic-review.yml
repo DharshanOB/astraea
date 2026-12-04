@@ -110,6 +110,7 @@ jobs:
             --out-deterministic-md deterministic_4layer_report.md \
             --out-gemini-md gemini_review_report.md \
             --out-erd schema_erd.mmd \
+            --out-flow business_flow.md \
             --out-comments repo_review_comments.json \
             "${extra_args[@]}"
           cat repo_review_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -148,4 +149,12 @@ jobs:
         with:
           name: periodic-schema-erd
           path: schema_erd.mmd
+          retention-days: 30
+
+      - name: Upload Business Flow & Logic Artifact
+        if: always() && hashFiles('business_flow.md') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: periodic-business-flow
+          path: business_flow.md
           retention-days: 30
