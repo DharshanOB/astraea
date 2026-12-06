@@ -1076,13 +1076,35 @@ def extract_business_flows(
         if doctype and doctype in bf.doctype_flows
         else bf.doctype_flows
     )
+    selected_moves = (
+        [m for m in bf.field_movements if doctype in (m.source_doctype, m.target_doctype)]
+        if doctype
+        else bf.field_movements
+    )
+    selected_overrides = (
+        [o for o in bf.field_overrides if o.doctype == doctype]
+        if doctype
+        else bf.field_overrides
+    )
+    selected_specs = (
+        {doctype: bf.doctype_field_specs[doctype]}
+        if doctype and doctype in bf.doctype_field_specs
+        else bf.doctype_field_specs
+    )
     return _truncate_to_token_budget(
         {
             "repo_path": str(target),
             "summary": bf.to_summary_dict(),
+            "hooks_overview": bf.hooks_overview,
             "business_flow_mermaid": bf.to_business_flowchart_mermaid(),
             "frappe_lifecycle_mermaid": bf.to_frappe_lifecycle_mermaid(),
+            "field_flow_mermaid": bf.to_field_flow_mermaid(),
             "workflow_state_mermaids": bf.to_workflow_state_mermaids(),
+            "field_movements": [asdict(m) for m in selected_moves[:60]],
+            "field_overrides": [asdict(o) for o in selected_overrides[:50]],
+            "doctype_field_specs": {
+                k: [asdict(s) for s in v[:30]] for k, v in list(selected_specs.items())[:20]
+            },
             "doctype_flows": {k: asdict(v) for k, v in list(selected_flows.items())[:25]},
             "whitelisted_apis": [asdict(a) for a in bf.whitelisted_apis[:25]],
             "scheduler_jobs": [asdict(j) for j in bf.scheduler_jobs[:15]],

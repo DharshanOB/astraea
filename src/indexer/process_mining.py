@@ -43,6 +43,15 @@ STANDARD_FRAPPE_APPS: frozenset[str] = frozenset(
         "education",
         "healthcare",
         "webshop",
+        "helpdesk",
+        "wiki",
+        "insights",
+        "builder",
+        "drive",
+        "telephony",
+        "print_designer",
+        "raven",
+        "gameplan",
     }
 )
 
@@ -208,9 +217,7 @@ SEEDED_CYCLES: dict[str, dict[str, Any]] = {
 }
 
 
-def transition_fingerprint(
-    from_node: str, to_node: str, kind: str, method: str
-) -> str:
+def transition_fingerprint(from_node: str, to_node: str, kind: str, method: str) -> str:
     """Compute a stable SHA-1 transition fingerprint matching Flowlane Intel."""
     raw = "|".join((from_node, to_node, kind, method))
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
@@ -336,9 +343,7 @@ class ProcessDiff:
     @property
     def has_changes(self) -> bool:
         """Return True when the PR adds, removes, or changes process transitions."""
-        return bool(
-            self.added_transitions or self.removed_transitions or self.modified_transitions
-        )
+        return bool(self.added_transitions or self.removed_transitions or self.modified_transitions)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize process diff cleanly into report dictionaries."""
@@ -486,11 +491,7 @@ class ProcessGraph:
                         q.append(nxt)
             if len(comp) < 2:
                 continue
-            c_trans = [
-                t.fingerprint
-                for t in active
-                if t.from_node in comp and t.to_node in comp
-            ]
+            c_trans = [t.fingerprint for t in active if t.from_node in comp and t.to_node in comp]
             if not c_trans:
                 continue
             cycles.append(
@@ -682,9 +683,7 @@ def diff_process_graphs(base: ProcessGraph, head: ProcessGraph) -> ProcessDiff:
         t.to_node for t in [*added, *removed]
     }
     affected_cycles = [
-        c.cycle_id
-        for c in head.cycles
-        if any(m in touched_nodes for m in c.member_nodes)
+        c.cycle_id for c in head.cycles if any(m in touched_nodes for m in c.member_nodes)
     ]
     return ProcessDiff(
         added_transitions=sorted(added, key=lambda t: (t.from_node, t.to_node, t.kind)),

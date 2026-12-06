@@ -181,10 +181,7 @@ def test_full_frappe_business_flow_workflows_hooks_js_and_logic(tmp_path: Path) 
     assert "before_submit" in wo_flow.hook_events
     assert "on_submit" in wo_flow.hook_events
     wo_rules = wo_flow.all_rules()
-    assert any(
-        r.kind == "validation_guard" and "Compliance Blocked" in r.summary
-        for r in wo_rules
-    )
+    assert any(r.kind == "validation_guard" and "Compliance Blocked" in r.summary for r in wo_rules)
     assert any(r.kind == "doc_creation" and r.target_doctype == "Project" for r in wo_rules)
     assert any(r.kind == "field_mutation" and "project" in r.summary for r in wo_rules)
     assert len(wo_flow.client_triggers) == 1
@@ -252,6 +249,7 @@ def test_mcp_cli_prompt_and_analyzer_business_flow_integration(tmp_path: Path) -
 
     out_md = tmp_path / "repo_out.md"
     out_flow = tmp_path / "flow_out.md"
+    out_html = tmp_path / "flow_out.html"
     rc = cli_main(
         [
             "--mode",
@@ -262,12 +260,721 @@ def test_mcp_cli_prompt_and_analyzer_business_flow_integration(tmp_path: Path) -
             str(out_md),
             "--out-flow",
             str(out_flow),
+            "--out-flow-html",
+            str(out_html),
         ]
     )
     assert rc == 0
     flow_txt = out_flow.read_text(encoding="utf-8")
     assert "## 3. Approval Workflows & State Machines" in flow_txt
     assert "stateDiagram-v2" in flow_txt
+    html_txt = out_html.read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in html_txt
+    assert 'id="astraea-flow-data"' in html_txt
+    assert "__ASTRAEA_FLOW_DATA__" not in html_txt
+    assert "Work Order" in html_txt
 
     # Keep mypy happy that RepoReviewReport typing matches
     assert isinstance(report, RepoReviewReport)
+
+
+def test_field_level_movements_overrides_and_interactive_html(tmp_path: Path) -> None:
+    app = tmp_path / "sample_field_app"
+    (app / "overrides").mkdir(parents=True)
+    (app / "public" / "js").mkdir(parents=True)
+    (app / "fixtures").mkdir(parents=True)
+    (app / "sample_field_app" / "doctype" / "tanker_spec").mkdir(parents=True)
+
+    (app / "hooks.py").write_text(
+        """
+app_name = "sample_field_app"
+fixtures = ["Property Setter", {"dt": "Custom Field"}]
+doc_events = {
+    "Work Order": {
+        "on_submit": "sample_field_app.overrides.work_order.on_submit",
+    }
+}
+doctype_js = {
+    "Sales Order": "public/js/sales_order.js",
+}
+""",
+        encoding="utf-8",
+    )
+
+    (app / "sample_field_app" / "doctype" / "tanker_spec" / "tanker_spec.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Tanker Spec",
+                "module": "Engineering",
+                "is_submittable": 1,
+                "fields": [
+                    {"fieldname": "sales_order", "fieldtype": "Link", "options": "Sales Order"},
+                    {
+                        "fieldname": "customer_name",
+                        "fieldtype": "Data",
+                        "fetch_from": "sales_order.customer",
+                        "read_only": 1,
+                    },
+                    {
+                        "fieldname": "chassis_no",
+                        "fieldtype": "Data",
+                        "mandatory_depends_on": "eval:doc.is_road_tanker==1",
+                        "allow_on_submit": 1,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (app / "fixtures" / "property_setter.json").write_text(
+        json.dumps(
+            [
+                {
+                    "doctype": "Property Setter",
+                    "doc_type": "Sales Order",
+                    "field_name": "delivery_date",
+                    "property": "reqd",
+                    "value": "1",
+                    "property_type": "Check",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    (app / "overrides" / "work_order.py").write_text(
+        """
+import frappe
+from frappe.model.mapper import get_mapped_doc
+
+def on_submit(doc, method=None):
+    proj = frappe.get_doc({
+        "doctype": "Project",
+        "sales_order": doc.sales_order,
+        "expected_start_date": doc.planned_start_date,
+    })
+    proj.insert()
+    doc.db_set("project", proj.name)
+    frappe.db.set_value("Tanker Spec", doc.tanker_spec, "work_order_ref", doc.name)
+
+@frappe.whitelist()
+def make_delivery(source_name):
+    def postprocess(source, target):
+        target.custom_spec = source.tanker_spec
+    return get_mapped_doc(
+        "Work Order",
+        source_name,
+        {
+            "Work Order": {
+                "doctype": "Delivery Note",
+                "field_map": {"sales_order": "against_sales_order"},
+            }
+        },
+        postprocess,
+    )
+""",
+        encoding="utf-8",
+    )
+
+    (app / "public" / "js" / "sales_order.js").write_text(
+        """
+frappe.ui.form.on("Sales Order", {
+    refresh(frm) {
+        frm.set_df_property("delivery_date", "read_only", 1);
+        frm.set_query("tanker_spec", () => ({ filters: { docstatus: 1 } }));
+        frm.add_custom_button("Create Spec", () => {
+            frappe.new_doc("Tanker Spec", {
+                sales_order: frm.doc.name,
+                requested_date: frm.doc.delivery_date
+            });
+        });
+    }
+});
+""",
+        encoding="utf-8",
+    )
+
+    bf = extract_business_flow(tmp_path)
+    moves = {
+        (m.source_doctype, m.source_field, m.target_doctype, m.target_field, m.mechanism)
+        for m in bf.field_movements
+    }
+    assert ("Sales Order", "customer", "Tanker Spec", "customer_name", "fetch_from") in moves
+    assert ("Sales Order", "delivery_date", "Tanker Spec", "requested_date", "js_new_doc") in moves
+    assert ("Work Order", "sales_order", "Project", "sales_order", "frappe.get_doc") in moves
+    assert ("Project", "name", "Work Order", "project", "doc.db_set") in moves
+    assert (
+        "Work Order",
+        "name",
+        "Tanker Spec",
+        "work_order_ref",
+        "frappe.db.set_value",
+    ) in moves
+    assert (
+        "Work Order",
+        "sales_order",
+        "Delivery Note",
+        "against_sales_order",
+        "get_mapped_doc.field_map",
+    ) in moves
+    assert (
+        "Work Order",
+        "tanker_spec",
+        "Delivery Note",
+        "custom_spec",
+        "doc_attr_assign",
+    ) in moves
+
+    ov_keys = {(o.doctype, o.fieldname, o.property_name, o.source_kind) for o in bf.field_overrides}
+    assert ("Sales Order", "delivery_date", "reqd", "Property Setter") in ov_keys
+    assert ("Sales Order", "delivery_date", "read_only", "JS set_df_property") in ov_keys
+    assert ("Sales Order", "tanker_spec", "query_filter", "JS set_query") in ov_keys
+    assert ("Tanker Spec", "chassis_no", "mandatory_depends_on", "Dynamic Expression") in ov_keys
+
+    ff_mmd = bf.to_field_flow_mermaid()
+    assert "flowchart LR" in ff_mmd
+    assert "Tanker_Spec__customer_name" in ff_mmd
+
+    html = bf.to_interactive_html()
+    assert "<!DOCTYPE html>" in html
+    assert "__ASTRAEA_FLOW_DATA__" not in html
+    assert "cdn.tailwindcss" not in html
+    assert "gstatic.com" not in html
+    assert "Tanker Spec" in html
+
+    mcp_res = extract_business_flows(repo_path=str(tmp_path), doctype="Tanker Spec")
+    assert mcp_res["summary"]["field_movement_count"] >= 6
+    assert mcp_res["summary"]["field_override_count"] >= 4
+    assert "flowchart LR" in mcp_res["field_flow_mermaid"]
+    assert "Tanker Spec" in mcp_res["doctype_field_specs"]
+    assert "Property Setter" in mcp_res["hooks_overview"]["fixtures"]
+
+
+def test_frappe_lowercase_loops_multiform_js_and_studio_cleanliness(tmp_path: Path) -> None:
+    """Verify lowercase setup dicts, loops, workflows, multi-form JS, and clean HTML payload."""
+    import re
+
+    app = tmp_path / "erp_custom"
+    for sub in (
+        "utils",
+        "custom_methods",
+        "api",
+        "public/js",
+        "test",
+        "erp_custom/doctype/opportunity",
+        "erp_custom/doctype/opportunity_item",
+        "erp_custom/doctype/sales_order",
+        "erp_custom/doctype/purchase_order",
+        "erp_custom/doctype/event",
+        "erp_custom/doctype/event_participants",
+        "erp_custom/doctype/grade",
+    ):
+        (app / sub).mkdir(parents=True)
+    (app / "__init__.py").write_text("", encoding="utf-8")
+    (app / "utils" / "__init__.py").write_text("", encoding="utf-8")
+    (app / "custom_methods" / "__init__.py").write_text("", encoding="utf-8")
+    (app / "api" / "__init__.py").write_text("", encoding="utf-8")
+
+    # Minimal JSON schemas so child tables and Link fields resolve statically
+    schemas = {
+        "opportunity": {
+            "doctype": "DocType",
+            "name": "Opportunity",
+            "module": "CRM",
+            "fields": [
+                {"fieldname": "custom_location", "fieldtype": "Link", "options": "Branch"},
+                {"fieldname": "opportunity_from", "fieldtype": "Data"},
+                {
+                    "fieldname": "items",
+                    "fieldtype": "Table",
+                    "options": "Opportunity Item",
+                },
+            ],
+        },
+        "opportunity_item": {
+            "doctype": "DocType",
+            "name": "Opportunity Item",
+            "istable": 1,
+            "fields": [{"fieldname": "item_code", "fieldtype": "Link", "options": "Item"}],
+        },
+        "sales_order": {
+            "doctype": "DocType",
+            "name": "Sales Order",
+            "module": "Selling",
+            "is_submittable": 1,
+            "fields": [
+                {"fieldname": "custom_location", "fieldtype": "Link", "options": "Branch"},
+                {
+                    "fieldname": "company_name",
+                    "fieldtype": "Data",
+                    "mandatory_depends_on": "eval:(doc.a || doc.b)",
+                },
+            ],
+        },
+        "purchase_order": {
+            "doctype": "DocType",
+            "name": "Purchase Order",
+            "module": "Buying",
+            "is_submittable": 1,
+            "fields": [{"fieldname": "branch", "fieldtype": "Link", "options": "Branch"}],
+        },
+        "event": {
+            "doctype": "DocType",
+            "name": "Event",
+            "module": "Core",
+            "fields": [
+                {
+                    "fieldname": "event_participants",
+                    "fieldtype": "Table",
+                    "options": "Event Participants",
+                }
+            ],
+        },
+        "event_participants": {
+            "doctype": "DocType",
+            "name": "Event Participants",
+            "istable": 1,
+            "fields": [{"fieldname": "reference_docname", "fieldtype": "Dynamic Link"}],
+        },
+        "grade": {
+            "doctype": "DocType",
+            "name": "Grade",
+            "module": "Setup",
+            "fields": [{"fieldname": "grade_name", "fieldtype": "Data", "reqd": 1}],
+        },
+    }
+    for folder, payload in schemas.items():
+        (app / "erp_custom" / "doctype" / folder / f"{folder}.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+    (app / "utils" / "location_doctypes.py").write_text(
+        "LOCATION_LOCKED_DOCTYPES = {'Sales Order': 'custom_location', "
+        "'Purchase Order': 'branch'}\n"
+        "LOCATION_SOURCE_LINKS = {'Purchase Order': (('sales_order', 'Sales Order'),)}\n",
+        encoding="utf-8",
+    )
+    (app / "hooks.py").write_text(
+        'app_name = "erp_custom"\n'
+        "from erp_custom.utils.location_doctypes import (\n"
+        "    LOCATION_LOCKED_DOCTYPES, LOCATION_SOURCE_LINKS,\n"
+        ")\n"
+        'doctype_js = {"Opportunity": ["public/js/opportunity.js", '
+        '"public/js/ticket_origin.js"]}\n'
+        'doc_events = {"*": {"before_validate": '
+        '["erp_custom.custom_methods.approval.validate_submit_through_workflow"]}}\n'
+        "for _dt in LOCATION_SOURCE_LINKS:\n"
+        "    doc_events.setdefault(_dt, {}).setdefault('before_validate', []).append(\n"
+        "        'erp_custom.custom_methods.location_source.fill_location_from_source'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    (app / "utils" / "custom_field.py").write_text(
+        "custom_fields = {\n"
+        "    'Opportunity': [\n"
+        "        {'fieldname': 'custom_branch_code', 'fieldtype': 'Data', "
+        "'fetch_from': 'custom_location.branch_code'},\n"
+        "    ],\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (app / "utils" / "property_setter.py").write_text(
+        "from frappe.custom.doctype.property_setter.property_setter import make_property_setter\n"
+        "property_setters = [{'doctype': 'Opportunity', 'field_name': 'title', "
+        "'property': 'hidden', 'value': 1, 'property_type': 'Check'}]\n"
+        "for _fn in ('naming_series', 'status'):\n"
+        "    property_setters.append({\n"
+        "        'doctype': 'Sales Order', 'field_name': _fn, "
+        "'property': 'read_only', 'value': 1, 'property_type': 'Check',\n"
+        "    })\n"
+        "def ensure_locks():\n"
+        "    for fieldname in ('customer', 'branch'):\n"
+        "        make_property_setter(\n"
+        "            'Sales Order', fieldname, 'read_only_depends_on', 'eval:1', 'Data'\n"
+        "        )\n",
+        encoding="utf-8",
+    )
+    (app / "utils" / "workflow_setup.py").write_text(
+        "APPROVAL_STATES = ('Draft', 'Approved', 'Rejected')\n"
+        "WORKFLOW_DEFINITIONS = [\n"
+        "    {\n"
+        "        'doctype': 'Sales Order',\n"
+        "        'workflow_name': 'Sales Order Approval',\n"
+        "        'requesters': ['Sales User'],\n"
+        "        'direct': ['Sales Manager'],\n"
+        "        'approvers': ['Director'],\n"
+        "        'extra_transitions': [('Approved', 'Close', 'Closed', ['Director'])],\n"
+        "    },\n"
+        "]\n"
+        "def _transition(state, action, next_state, role, allow_self):\n"
+        "    return {'state': state, 'action': action, 'next_state': next_state}\n"
+        "def _apply():\n"
+        "    return [\n"
+        "        _transition('Draft', 'Approve', approved, 'Director', False),\n"
+        "        _transition('Draft', 'Reject', 'Rejected', 'Director', False),\n"
+        "    ]\n",
+        encoding="utf-8",
+    )
+    (app / "custom_methods" / "approval.py").write_text(
+        "APPROVAL_DOCTYPES = {'Sales Order'}\n"
+        "def validate_submit_through_workflow(doc, method=None):\n"
+        "    if doc.doctype not in APPROVAL_DOCTYPES:\n"
+        "        return\n"
+        "    frappe.throw('Approval needed')\n",
+        encoding="utf-8",
+    )
+    (app / "custom_methods" / "location_source.py").write_text(
+        "from erp_custom.utils.location_doctypes import (\n"
+        "    LOCATION_LOCKED_DOCTYPES, LOCATION_SOURCE_LINKS,\n"
+        ")\n"
+        "def fill_location_from_source(doc, method=None):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (app / "custom_methods" / "sales_order.py").write_text(
+        "DISPATCH_FIELDS = ('po_no', 'lr_no')\n"
+        "def copy_dispatch(doc, qt_name):\n"
+        "    qt = frappe.get_cached_doc('Quotation', qt_name)\n"
+        "    for f in DISPATCH_FIELDS:\n"
+        "        doc.set(f, qt.get(f))\n",
+        encoding="utf-8",
+    )
+    (app / "api" / "purchase_order.py").write_text(
+        "from frappe.model.mapper import get_mapped_doc\n"
+        "def make_po(source_name):\n"
+        "    def set_missing(source, target):\n"
+        "        target.branch = source.custom_location\n"
+        "    child_map = {'name': 'sales_order_item'}\n"
+        "    maps = {\n"
+        "        'Sales Order': {'doctype': 'Purchase Order'},\n"
+        "        'Sales Order Item': {'doctype': 'Purchase Order Item', 'field_map': child_map},\n"
+        "    }\n"
+        "    return get_mapped_doc('Sales Order', source_name, maps, None, set_missing)\n",
+        encoding="utf-8",
+    )
+    (app / "public" / "js" / "opportunity.js").write_text(
+        "const HIDDEN_OPP = ['source', 'campaign'];\n"
+        "frappe.ui.form.on('Opportunity Item', { item_code(frm) {} });\n"
+        "frappe.ui.form.on('Opportunity', {\n"
+        "    setup(frm) {\n"
+        "        frm.set_df_property('opportunity_from', 'read_only', 1);\n"
+        "        HIDDEN_OPP.forEach((f) => frm.set_df_property(f, 'hidden', 1));\n"
+        "    }\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    (app / "public" / "js" / "purchase_order.js").write_text(
+        "frappe.ui.form.on('Purchase Order', {\n"
+        "    onload(frm) {\n"
+        "        frappe.db.get_value('Supplier Quotation', 'SQ-1', 'custom_location')\n"
+        "            .then((r) => frm.set_value('branch', r.message.custom_location));\n"
+        "        frappe.db.get_value('Sales Order', 'SO-1', 'custom_location')\n"
+        "            .then((r) => frm.set_value('branch', r.message.custom_location));\n"
+        "    }\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    (app / "public" / "js" / "customer.js").write_text(
+        "frappe.ui.form.on('Customer', {\n"
+        "    refresh(frm) {\n"
+        "        frappe.new_doc('Event', {\n"
+        "            event_participants: [{ reference_docname: frm.doc.name }]\n"
+        "        });\n"
+        "    }\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    # Shared utility JS without form handler must never invent `ticket_origin` DocType
+    (app / "public" / "js" / "ticket_origin.js").write_text(
+        "function add_btns(frm) { frm.add_custom_button('Open in Helpdesk', () => {}); }\n",
+        encoding="utf-8",
+    )
+    # Test utility must never leak into process graph or custom fields
+    (app / "test" / "utils.py").write_text(
+        "def make_grade():\n    frappe.get_doc({'doctype': 'Grade'}).insert()\n",
+        encoding="utf-8",
+    )
+
+    bf = extract_business_flow(tmp_path)
+    assert any(
+        w.doctype == "Sales Order" and w.name == "Sales Order Approval" for w in bf.workflows
+    )
+    assert "ticket_origin" not in bf.doctype_flows
+    assert "Grade" in bf.doctype_flows
+    assert "before_validate" not in bf.doctype_flows["Grade"].hook_events
+    assert "before_validate" in bf.doctype_flows["Sales Order"].hook_events
+
+    moves = {
+        (m.source_doctype, m.source_field, m.target_doctype, m.target_field, m.mechanism)
+        for m in bf.field_movements
+    }
+    assert ("Branch", "branch_code", "Opportunity", "custom_branch_code", "fetch_from") in moves
+    assert (
+        "Sales Order",
+        "custom_location",
+        "Purchase Order",
+        "branch",
+        "doc_events.source_link",
+    ) in moves
+    assert (
+        "Sales Order",
+        "custom_location",
+        "Purchase Order",
+        "branch",
+        "doc_attr_assign",
+    ) in moves
+    assert ("Sales Order", "custom_location", "Purchase Order", "branch", "js_set_value") in moves
+    assert (
+        "Supplier Quotation",
+        "custom_location",
+        "Purchase Order",
+        "branch",
+        "js_set_value",
+    ) in moves
+    assert ("Customer", "name", "Event Participants", "reference_docname", "js_new_doc") in moves
+
+    ovs = {(o.doctype, o.fieldname, o.property_name, o.source_kind) for o in bf.field_overrides}
+    assert ("Opportunity", "opportunity_from", "read_only", "JS set_df_property") in ovs
+    assert ("Opportunity", "source", "hidden", "JS set_df_property") in ovs
+    assert ("Opportunity Item", "opportunity_from", "read_only", "JS set_df_property") not in ovs
+    assert ("Sales Order", "naming_series", "read_only", "Property Setter") in ovs
+    assert ("Sales Order", "customer", "read_only_depends_on", "Property Setter") in ovs
+    assert ("Sales Order", "(DocType)", "read_only_depends_on", "Property Setter") not in ovs
+
+    md = bf.to_full_markdown()
+    assert r"eval:(doc.a \|\| doc.b)" in md
+    html = bf.to_interactive_html()
+    m = re.search(r'<script[^>]*id="astraea-flow-data"[^>]*>(.*?)</script>', html, re.S)
+    assert m is not None
+    payload = json.loads(m.group(1))
+    node_ids = {n["id"] for n in payload["nodes"]}
+    assert "__new__" not in node_ids
+    assert "ticket_origin" not in node_ids
+
+
+def test_blueprint_erd_dormancy_grouped_workflows_status_and_cascade(tmp_path: Path) -> None:
+    """Verify Master/Domain ERDs, dormant filtering, grouped workflows, status, and cascades."""
+    app = tmp_path / "erp_blueprint"
+    for sub in (
+        "erp_blueprint/doctype/legacy_badge",
+        "erp_blueprint/doctype/orphan_row",
+        "erp_blueprint/doctype/cancel_log",
+        "utils",
+        "custom_methods",
+        "api",
+    ):
+        (app / sub).mkdir(parents=True)
+
+    (app / "__init__.py").write_text("", encoding="utf-8")
+    (app / "hooks.py").write_text(
+        """
+app_name = "erp_blueprint"
+doc_events = {
+    "Quotation": {"before_cancel": "erp_blueprint.custom_methods.approval.mark_cancelled"},
+    "Sales Order": {"before_cancel": "erp_blueprint.custom_methods.approval.mark_cancelled"},
+    "HD Ticket": {"validate": "erp_blueprint.custom_methods.hd_status.enforce_status_rules"},
+    # "CRM Deal": {"validate": "erp_blueprint.custom_methods.crm_deal.sync"},
+}
+after_migrate = [
+    "erp_blueprint.utils.custom_field.setup_fields",
+    "erp_blueprint.utils.workflow_setup.setup_workflows",
+]
+""",
+        encoding="utf-8",
+    )
+
+    (app / "erp_blueprint" / "doctype" / "legacy_badge" / "legacy_badge.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Legacy Badge",
+                "module": "Setup",
+                "fields": [
+                    {"fieldname": "badge_code", "fieldtype": "Data", "unique": 1, "reqd": 1}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app / "erp_blueprint" / "doctype" / "orphan_row" / "orphan_row.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Orphan Row",
+                "module": "Selling",
+                "istable": 1,
+                "fields": [{"fieldname": "item_code", "fieldtype": "Link", "options": "Item"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app / "erp_blueprint" / "doctype" / "cancel_log" / "cancel_log.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Cancel Log",
+                "module": "Selling",
+                "fields": [
+                    {
+                        "fieldname": "sales_order",
+                        "fieldtype": "Link",
+                        "options": "Sales Order",
+                        "reqd": 1,
+                    },
+                    {"fieldname": "reason", "fieldtype": "Text", "reqd": 1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (app / "utils" / "custom_field.py").write_text(
+        """
+RETIRED_CUSTOM_FIELDS = {"Item": ["custom_legacy_badge"]}
+custom_fields = {
+    "Branch": [{"fieldname": "branch_code", "fieldtype": "Data", "unique": 1, "reqd": 1}],
+    "Sales Order": [
+        {"fieldname": "custom_location", "fieldtype": "Link", "options": "Branch", "reqd": 1},
+        {
+            "fieldname": "branch_code",
+            "fieldtype": "Data",
+            "fetch_from": "custom_location.branch_code",
+        },
+    ],
+    "Quotation": [
+        {"fieldname": "custom_location", "fieldtype": "Link", "options": "Branch", "reqd": 1},
+    ],
+    "Purchase Order": [
+        {"fieldname": "custom_location", "fieldtype": "Link", "options": "Branch", "reqd": 1},
+    ],
+    "HD Ticket": [{"fieldname": "branch", "fieldtype": "Link", "options": "Branch"}],
+    "CRM Deal": [{"fieldname": "branch", "fieldtype": "Link", "options": "Branch"}],
+}
+""",
+        encoding="utf-8",
+    )
+    (app / "utils" / "workflow_setup.py").write_text(
+        """
+def _transition(s0, act, s1, role, self_app):
+    return {"state": s0, "action": act, "next_state": s1, "allowed": role}
+
+WORKFLOW_DEFINITIONS = [
+    {
+        "doctype": "Quotation",
+        "workflow_name": "Quotation Approval",
+        "approvers": ["Operation Manager"],
+    },
+    {
+        "doctype": "Sales Order",
+        "workflow_name": "Sales Order Approval",
+        "approvers": ["Operation Manager"],
+    },
+    {
+        "doctype": "Purchase Order",
+        "workflow_name": "Purchase Order Approval",
+        "approvers": ["Operation Manager"],
+    },
+]
+def setup_workflows():
+    _transition("Draft", "Approve", "Approved", "Operation Manager", False)
+    _transition("Draft", "Reject", "Rejected", "Operation Manager", False)
+""",
+        encoding="utf-8",
+    )
+    (app / "custom_methods" / "approval.py").write_text(
+        """
+import frappe
+def mark_cancelled(doc, method=None):
+    frappe.db.set_value(doc.doctype, doc.name, "workflow_state", "Cancelled")
+""",
+        encoding="utf-8",
+    )
+    (app / "custom_methods" / "hd_status.py").write_text(
+        """
+import frappe
+OPEN = "Open"
+IN_PROGRESS = "In Progress"
+WAITING_SUPPLIER = "Waiting for Supplier"
+CLOSED = "Closed"
+JUNK_REASON = "Junk"
+
+def set_status(ticket, status):
+    frappe.db.set_value("HD Ticket", ticket, "status", status)
+
+def enforce_status_rules(doc, method=None):
+    if doc.status == WAITING_SUPPLIER:
+        set_status(doc.name, IN_PROGRESS)
+""",
+        encoding="utf-8",
+    )
+    (app / "api" / "hd_actions.py").write_text(
+        """
+import frappe
+from erp_blueprint.custom_methods.hd_status import (
+    CLOSED,
+    IN_PROGRESS,
+    OPEN,
+    WAITING_SUPPLIER,
+    set_status,
+)
+
+def hold(doc, status):
+    doc.status = status
+    doc.save()
+
+@frappe.whitelist()
+def wait_for_supplier(ticket):
+    doc = frappe.get_doc("HD Ticket", ticket)
+    if doc.status in (OPEN, IN_PROGRESS):
+        hold(doc, WAITING_SUPPLIER)
+
+@frappe.whitelist()
+def close_ticket(ticket):
+    doc = frappe.get_doc("HD Ticket", ticket)
+    hold(doc, CLOSED)
+""",
+        encoding="utf-8",
+    )
+    (app / "custom_methods" / "cancel_cascade.py").write_text(
+        """
+import frappe
+
+class OrderCancelRunner:
+    def run(self, sales_order):
+        so = frappe.get_doc("Sales Order", sales_order)
+        po = frappe.get_doc("Purchase Order", "PO-1")
+        if po.docstatus == 1:
+            po.cancel()
+        mr = frappe.get_doc("Material Request", "MR-1")
+        mr.save()
+        log = frappe.get_doc({"doctype": "Cancel Log", "sales_order": so.name, "reason": "drop"})
+        log.insert()
+        so.save()
+""",
+        encoding="utf-8",
+    )
+
+    bf = extract_business_flow(tmp_path)
+    dormant_names = {d.doctype for d in bf.dormant_doctypes}
+    assert {"Legacy Badge", "Orphan Row", "CRM Deal"}.issubset(dormant_names)
+    assert len(bf.custom_status_lifecycles) == 1
+    assert bf.custom_status_lifecycles[0].doctype == "HD Ticket"
+    assert "Junk" not in bf.custom_status_lifecycles[0].states
+    assert any("OrderCancelRunner.run" in c.symbol for c in bf.cascade_flows)
+
+    md = bf.to_full_markdown()
+    assert "### Master Architecture ERD (High-Level Cross-Domain Map)" in md
+    assert "### Domain 1 ERD" in md
+    assert "### Legacy / Dormant DocTypes & Retired Extensions" in md
+    assert "### 3A. Approval Workflows" in md
+    assert "Shared Approval Flow" in md
+    assert "### 3B. HD Ticket Status & Closure Lifecycle" in md
+    assert "### 3C." in md
+    assert "## 8. Source Verification Index" in md
+    assert "hooks.py" in md
+    assert "cancel_log.json" in md
+    assert "erDiagram" in md
+    assert "flowchart TD" in md
+

@@ -111,6 +111,7 @@ jobs:
             --out-gemini-md gemini_review_report.md \
             --out-erd schema_erd.mmd \
             --out-flow business_flow.md \
+            --out-flow-html business_flow.html \
             --out-comments repo_review_comments.json \
             "${extra_args[@]}"
           cat repo_review_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -157,4 +158,12 @@ jobs:
         with:
           name: periodic-business-flow
           path: business_flow.md
+          retention-days: 30
+
+      - name: Upload Interactive Business Flow HTML Artifact
+        if: always() && hashFiles('business_flow.html') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: periodic-business-flow-html
+          path: business_flow.html
           retention-days: 30

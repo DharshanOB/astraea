@@ -49,7 +49,7 @@ STANDARD_APP_REPOS: dict[str, str] = {
 }
 
 _HOOK_DICT_LIST_VARS: frozenset[str] = frozenset(
-    {"extend_doctype_class", "scheduler_events", "jenv"}
+    {"extend_doctype_class", "scheduler_events", "jenv", "doctype_js", "doctype_list_js"}
 )
 _HOOK_DICT_STR_VARS: frozenset[str] = frozenset(
     {
@@ -58,8 +58,6 @@ _HOOK_DICT_STR_VARS: frozenset[str] = frozenset(
         "override_doctype_dashboards",
         "permission_query_conditions",
         "has_permission",
-        "doctype_js",
-        "doctype_list_js",
     }
 )
 
@@ -84,8 +82,30 @@ class DocTypeFieldMeta(BaseModel):
     label: str = ""
     reqd: bool = False
     read_only: bool = False
+    hidden: bool = False
+    allow_on_submit: bool = False
+    unique: bool = False
+    default: str = ""
+    fetch_from: str = ""
+    fetch_if_empty: bool = False
+    depends_on: str = ""
+    mandatory_depends_on: str = ""
+    read_only_depends_on: str = ""
+    permlevel: int = 0
     is_custom_field: bool = False
     source_file: str = ""
+
+
+class PropertySetterMeta(BaseModel):
+    """Frappe Property Setter override extracted from JSON fixtures or Python setup."""
+
+    doctype: str
+    fieldname: str = ""
+    property_name: str
+    value: str = ""
+    property_type: str = ""
+    source_file: str = ""
+    line: int = 1
 
 
 class DocTypePermMeta(BaseModel):
@@ -137,11 +157,32 @@ class HookBindings(BaseModel):
     permission_query_conditions: dict[str, str] = Field(default_factory=dict)
     has_permission: dict[str, str] = Field(default_factory=dict)
     doctype_js: dict[str, str] = Field(default_factory=dict)
+    doctype_js_files: dict[str, list[str]] = Field(default_factory=dict)
     doctype_list_js: dict[str, str] = Field(default_factory=dict)
+    doctype_list_js_files: dict[str, list[str]] = Field(default_factory=dict)
     scheduler_events: dict[str, list[str]] = Field(default_factory=dict)
     after_install: list[str] = Field(default_factory=list)
     after_migrate: list[str] = Field(default_factory=list)
+    fixtures: list[str] = Field(default_factory=list)
     hook_locations: dict[str, int] = Field(default_factory=dict)
+
+    def all_doctype_js(self) -> dict[str, list[str]]:
+        """Return mapping from DocType -> all client JS script paths (preserving list entries)."""
+        out: dict[str, list[str]] = {dt: list(paths) for dt, paths in self.doctype_js_files.items()}
+        for dt, rel in self.doctype_js.items():
+            if rel and rel not in out.setdefault(dt, []):
+                out[dt].insert(0, rel)
+        return out
+
+    def all_doctype_list_js(self) -> dict[str, list[str]]:
+        """Return mapping from DocType -> all list JS script paths."""
+        out: dict[str, list[str]] = {
+            dt: list(paths) for dt, paths in self.doctype_list_js_files.items()
+        }
+        for dt, rel in self.doctype_list_js.items():
+            if rel and rel not in out.setdefault(dt, []):
+                out[dt].insert(0, rel)
+        return out
 
 
 class SymbolLocation(BaseModel):
@@ -170,6 +211,7 @@ class _AppScanSnapshot(BaseModel):
     hooks: HookBindings
     dashboards: dict[str, dict[str, Any]] = Field(default_factory=dict)
     custom_fields: list[tuple[str, DocTypeFieldMeta]] = Field(default_factory=list)
+    property_setters: list[PropertySetterMeta] = Field(default_factory=list)
 
 
 class DependencyAppIndex(BaseModel):
@@ -181,6 +223,7 @@ class DependencyAppIndex(BaseModel):
     doctypes: dict[str, DocTypeMeta] = Field(default_factory=dict)
     hooks_by_app: dict[str, HookBindings] = Field(default_factory=dict)
     dashboards: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    property_setters: list[PropertySetterMeta] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     _module_roots: dict[str, str] = PrivateAttr(default_factory=dict)
     _ast_cache: dict[str, ast.Module | None] = PrivateAttr(default_factory=dict)
@@ -269,9 +312,7 @@ class DependencyAppIndex(BaseModel):
         if tree is None:
             return False
         target_cls = parts[-1]
-        return any(
-            isinstance(node, ast.ClassDef) and node.name == target_cls for node in tree.body
-        )
+        return any(isinstance(node, ast.ClassDef) and node.name == target_cls for node in tree.body)
 
     def resolve_class_methods(
         self,
@@ -436,9 +477,7 @@ class DependencyAppIndex(BaseModel):
         target_cls = _doctype_to_class_name(meta.name)
         methods: dict[str, SymbolLocation] = {}
         for node in tree.body:
-            if isinstance(node, ast.ClassDef) and (
-                node.name == target_cls or not methods
-            ):
+            if isinstance(node, ast.ClassDef) and (node.name == target_cls or not methods):
                 cls_methods: dict[str, SymbolLocation] = {}
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -543,6 +582,7 @@ def resolve_frappe_dependencies(
         for dt_name, dash_data in snap.dashboards.items():
             index.dashboards[dt_name] = dash_data
         all_custom_fields.extend(snap.custom_fields)
+        index.property_setters.extend(snap.property_setters)
 
     for target_dt, field_meta in all_custom_fields:
         index.merge_custom_fields(target_dt, [field_meta])
@@ -567,9 +607,11 @@ def parse_hooks_file(
     except (OSError, SyntaxError):
         return bindings
 
-    env = _collect_module_env(tree)
-    for node in tree.body:
-        _apply_hook_stmt(node, env, bindings)
+    from indexer.frappe_static_eval import FrappeStaticEvaluator
+
+    evaluator = FrappeStaticEvaluator(app_root=app_root, app_name=app_name)
+    env = evaluator.evaluate_module(tree)
+    _populate_bindings_from_env(tree, env, bindings)
     return bindings
 
 
@@ -805,7 +847,7 @@ def _load_or_scan_app(
     cache_dir: Path,
     use_cache: bool,
 ) -> _AppScanSnapshot:
-    cache_file = cache_dir / "dep_index" / f"{app.name}-{(app.commit_sha or 'local')[:12]}.json"
+    cache_file = cache_dir / "dep_index" / f"{app.name}-{(app.commit_sha or 'local')[:12]}-v3.json"
     if use_cache and app.commit_sha and cache_file.is_file():
         try:
             text = cache_file.read_text(encoding="utf-8", errors="replace")
@@ -835,6 +877,7 @@ def _scan_app_metadata(app: ResolvedApp) -> _AppScanSnapshot:
     doctypes: dict[str, DocTypeMeta] = {}
     dashboards: dict[str, dict[str, Any]] = {}
     custom_fields: list[tuple[str, DocTypeFieldMeta]] = []
+    property_setters: list[PropertySetterMeta] = []
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
@@ -851,9 +894,11 @@ def _scan_app_metadata(app: ResolvedApp) -> _AppScanSnapshot:
                     dt_guess = _snake_to_title(fname.removesuffix("_dashboard.py"))
                     dashboards[dt_guess] = dash
             elif fname.endswith(".json"):
-                _scan_json_metadata(fpath, root, app.name, doctypes, custom_fields)
+                _scan_json_metadata(
+                    fpath, root, app.name, doctypes, custom_fields, property_setters
+                )
             elif app.is_custom and fname.endswith(".py"):
-                _scan_python_custom_fields(fpath, root, custom_fields)
+                _scan_python_custom_fields(fpath, root, app.name, custom_fields, property_setters)
 
     return _AppScanSnapshot(
         app_name=app.name,
@@ -862,6 +907,45 @@ def _scan_app_metadata(app: ResolvedApp) -> _AppScanSnapshot:
         hooks=hooks,
         dashboards=dashboards,
         custom_fields=custom_fields,
+        property_setters=property_setters,
+    )
+
+
+def _field_meta_from_dict(
+    fld: dict[str, Any],
+    *,
+    is_custom_field: bool,
+    source_file: str,
+) -> DocTypeFieldMeta | None:
+    fieldname = str(fld.get("fieldname", "") or "").strip()
+    fieldtype = str(fld.get("fieldtype", "") or "").strip()
+    if not (fieldname and fieldtype):
+        return None
+    raw_default = fld.get("default")
+    default_s = "" if raw_default is None else str(raw_default).strip()
+    try:
+        permlevel = int(fld.get("permlevel", 0) or 0)
+    except (TypeError, ValueError):
+        permlevel = 0
+    return DocTypeFieldMeta(
+        fieldname=fieldname,
+        fieldtype=fieldtype,
+        options=str(fld.get("options", "") or "").strip(),
+        label=str(fld.get("label", "") or "").strip(),
+        reqd=bool(fld.get("reqd", 0)),
+        read_only=bool(fld.get("read_only", 0)),
+        hidden=bool(fld.get("hidden", 0)),
+        allow_on_submit=bool(fld.get("allow_on_submit", 0)),
+        unique=bool(fld.get("unique", 0)),
+        default=default_s,
+        fetch_from=str(fld.get("fetch_from", "") or "").strip(),
+        fetch_if_empty=bool(fld.get("fetch_if_empty", 0)),
+        depends_on=str(fld.get("depends_on", "") or "").strip(),
+        mandatory_depends_on=str(fld.get("mandatory_depends_on", "") or "").strip(),
+        read_only_depends_on=str(fld.get("read_only_depends_on", "") or "").strip(),
+        permlevel=permlevel,
+        is_custom_field=is_custom_field,
+        source_file=source_file,
     )
 
 
@@ -871,6 +955,7 @@ def _scan_json_metadata(
     app_name: str,
     doctypes: dict[str, DocTypeMeta],
     custom_fields: list[tuple[str, DocTypeFieldMeta]],
+    property_setters: list[PropertySetterMeta],
 ) -> None:
     try:
         raw = json.loads(fpath.read_text(encoding="utf-8", errors="replace"))
@@ -885,79 +970,299 @@ def _scan_json_metadata(
     records = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
     rel = _safe_rel_path(fpath, app_root)
     for rec in records:
-        if not isinstance(rec, dict) or rec.get("doctype") != "Custom Field":
+        if not isinstance(rec, dict):
             continue
-        target_dt = str(rec.get("dt", "") or "").strip()
-        fieldname = str(rec.get("fieldname", "") or "").strip()
-        fieldtype = str(rec.get("fieldtype", "") or "").strip()
-        if not (target_dt and fieldname and fieldtype):
-            continue
-        custom_fields.append(
-            (
-                target_dt,
-                DocTypeFieldMeta(
-                    fieldname=fieldname,
-                    fieldtype=fieldtype,
-                    options=str(rec.get("options", "") or "").strip(),
-                    label=str(rec.get("label", "") or "").strip(),
-                    reqd=bool(rec.get("reqd", 0)),
-                    read_only=bool(rec.get("read_only", 0)),
-                    is_custom_field=True,
+        rec_dt = rec.get("doctype")
+        if rec_dt == "Custom Field":
+            target_dt = str(rec.get("dt", "") or "").strip()
+            fmeta = _field_meta_from_dict(rec, is_custom_field=True, source_file=rel)
+            if target_dt and fmeta is not None:
+                custom_fields.append((target_dt, fmeta))
+        elif rec_dt == "Property Setter":
+            doc_type = str(rec.get("doc_type", "") or "").strip()
+            prop_name = str(rec.get("property", "") or "").strip()
+            if not (doc_type and prop_name):
+                continue
+            raw_val = rec.get("value")
+            property_setters.append(
+                PropertySetterMeta(
+                    doctype=doc_type,
+                    fieldname=str(rec.get("field_name", "") or "").strip(),
+                    property_name=prop_name,
+                    value="" if raw_val is None else str(raw_val).strip(),
+                    property_type=str(rec.get("property_type", "") or "").strip(),
                     source_file=rel,
-                ),
+                    line=1,
+                )
             )
-        )
 
 
 def _scan_python_custom_fields(
     py_path: Path,
     app_root: Path,
+    app_name: str,
     custom_fields: list[tuple[str, DocTypeFieldMeta]],
+    property_setters: list[PropertySetterMeta],
 ) -> None:
     try:
         text = py_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
-    if "CUSTOM_FIELDS" not in text:
+    low = text.lower()
+    has_cf = "custom_field" in low or "create_custom_fields" in low
+    has_ps = "property_setter" in low
+    if not (has_cf or has_ps):
         return
     try:
         tree = ast.parse(text, filename=str(py_path))
     except (SyntaxError, ValueError):
         return
-    env = _collect_module_env(tree)
-    cf = env.get("CUSTOM_FIELDS")
-    if not isinstance(cf, dict):
-        return
+    from indexer.frappe_static_eval import FrappeStaticEvaluator
+    from indexer.permission_auditor import _is_test_path
+
     rel = _safe_rel_path(py_path, app_root)
-    for dt_key, field_list in cf.items():
-        if isinstance(dt_key, str):
-            targets = [dt_key]
-        elif isinstance(dt_key, tuple):
-            targets = [str(x) for x in dt_key if isinstance(x, str)]
-        else:
-            targets = []
-        if not isinstance(field_list, list):
+    if _is_test_path(rel):
+        return
+    evaluator = FrappeStaticEvaluator(app_root=app_root, app_name=app_name)
+    env = evaluator.evaluate_module(tree)
+
+    if has_cf:
+        _collect_python_custom_fields(tree, env, rel, custom_fields)
+
+    if has_ps:
+        _extract_python_property_setters(tree, env, evaluator, rel, property_setters)
+
+
+def _collect_python_custom_fields(
+    tree: ast.Module,
+    env: dict[str, Any],
+    rel: str,
+    custom_fields: list[tuple[str, DocTypeFieldMeta]],
+) -> None:
+    # Skip symbols only imported from another module so fields keep their defining file path.
+    assigned_locally: set[str] = {
+        stmt.targets[0].id
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    } | {
+        stmt.target.id
+        for stmt in tree.body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    }
+    imported_only: set[str] = {
+        alias.asname or alias.name
+        for stmt in tree.body
+        if isinstance(stmt, ast.ImportFrom)
+        for alias in stmt.names
+    } - assigned_locally
+
+    candidate_dicts: list[dict[Any, Any]] = []
+    seen_ids: set[int] = set()
+
+    for var_name, val in env.items():
+        if var_name in imported_only or not isinstance(val, dict) or "retired" in var_name.lower():
             continue
-        for fld in field_list:
-            if not isinstance(fld, dict):
-                continue
-            fn = str(fld.get("fieldname", "") or "").strip()
-            ft = str(fld.get("fieldtype", "") or "").strip()
-            if not (fn and ft):
-                continue
-            fmeta = DocTypeFieldMeta(
-                fieldname=fn,
-                fieldtype=ft,
-                options=str(fld.get("options", "") or "").strip(),
-                label=str(fld.get("label", "") or "").strip(),
-                reqd=bool(fld.get("reqd", 0)),
-                read_only=bool(fld.get("read_only", 0)),
-                is_custom_field=True,
-                source_file=rel,
+        if var_name.lower() in ("custom_fields", "custom_field_definitions", "custom_fields_map"):
+            if id(val) not in seen_ids:
+                seen_ids.add(id(val))
+                candidate_dicts.append(val)
+
+    # Also harvest dicts passed directly to `create_custom_fields(...)` calls
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = (
+            node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else (node.func.id if isinstance(node.func, ast.Name) else "")
+        )
+        if fn != "create_custom_fields" or not node.args:
+            continue
+        arg0 = node.args[0]
+        if isinstance(arg0, ast.Name) and arg0.id not in imported_only:
+            val = env.get(arg0.id)
+            if isinstance(val, dict) and id(val) not in seen_ids:
+                seen_ids.add(id(val))
+                candidate_dicts.append(val)
+
+    # Fallback: include sibling module dicts whose values are lists of valid field dicts
+    for var_name, val in env.items():
+        if (
+            var_name in imported_only
+            or id(val) in seen_ids
+            or not isinstance(val, dict)
+            or "retired" in var_name.lower()
+        ):
+            continue
+        if any(
+            isinstance(v, list)
+            and any(
+                isinstance(fld, dict) and "fieldname" in fld and "fieldtype" in fld for fld in v
             )
-            for t in targets:
-                if t.strip():
-                    custom_fields.append((t.strip(), fmeta))
+            for v in val.values()
+        ):
+            seen_ids.add(id(val))
+            candidate_dicts.append(val)
+
+    seen_dt_fields: set[tuple[str, str]] = set()
+    for cf_dict in candidate_dicts:
+        for dt_key, field_list in cf_dict.items():
+            if isinstance(dt_key, str):
+                targets = [dt_key]
+            elif isinstance(dt_key, tuple):
+                targets = [str(x) for x in dt_key if isinstance(x, str)]
+            else:
+                targets = []
+            if not isinstance(field_list, list):
+                continue
+            for fld in field_list:
+                if not isinstance(fld, dict):
+                    continue
+                fmeta = _field_meta_from_dict(fld, is_custom_field=True, source_file=rel)
+                if fmeta is None:
+                    continue
+                for t in targets:
+                    dt_clean = t.strip()
+                    if dt_clean and (dt_clean, fmeta.fieldname) not in seen_dt_fields:
+                        seen_dt_fields.add((dt_clean, fmeta.fieldname))
+                        custom_fields.append((dt_clean, fmeta))
+
+
+def _extract_python_property_setters(
+    tree: ast.Module,
+    env: dict[str, Any],
+    evaluator: Any,
+    rel: str,
+    out: list[PropertySetterMeta],
+) -> None:
+    for var_name, ps_var in env.items():
+        if not isinstance(ps_var, list):
+            continue
+        if var_name.lower() not in (
+            "property_setters",
+            "property_setter_definitions",
+            "property_setters_list",
+        ):
+            continue
+        for rec in ps_var:
+            if not isinstance(rec, dict):
+                continue
+            dt = str(rec.get("doc_type") or rec.get("doctype") or "").strip()
+            prop = str(rec.get("property") or rec.get("property_name") or "").strip()
+            if dt and prop:
+                val = rec.get("value")
+                out.append(
+                    PropertySetterMeta(
+                        doctype=dt,
+                        fieldname=str(rec.get("field_name") or rec.get("fieldname") or "").strip(),
+                        property_name=prop,
+                        value="" if val is None else str(val).strip(),
+                        property_type=str(rec.get("property_type", "") or "").strip(),
+                        source_file=rel,
+                        line=1,
+                    )
+                )
+
+    _scan_make_property_setter_stmts(tree.body, env, evaluator, rel, out)
+
+
+def _scan_make_property_setter_stmts(
+    stmts: list[ast.stmt],
+    env: dict[str, Any],
+    evaluator: Any,
+    rel: str,
+    out: list[PropertySetterMeta],
+) -> None:
+    """Walk statements preserving simple enclosing `for` loops around `make_property_setter`."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+            seq = evaluator.eval_expr(stmt.iter, env)
+            if isinstance(seq, (list, tuple, set)):
+                for item in list(seq)[:100]:
+                    loop_env = dict(env)
+                    loop_env[stmt.target.id] = item
+                    _scan_make_property_setter_stmts(stmt.body, loop_env, evaluator, rel, out)
+                continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _scan_make_property_setter_stmts(stmt.body, env, evaluator, rel, out)
+            continue
+        if isinstance(stmt, ast.If):
+            _scan_make_property_setter_stmts(stmt.body, env, evaluator, rel, out)
+            _scan_make_property_setter_stmts(stmt.orelse, env, evaluator, rel, out)
+            continue
+        if isinstance(stmt, (ast.With, ast.AsyncWith, ast.While)):
+            _scan_make_property_setter_stmts(stmt.body, env, evaluator, rel, out)
+            continue
+        if isinstance(stmt, ast.Try):
+            _scan_make_property_setter_stmts(stmt.body, env, evaluator, rel, out)
+            for h in stmt.handlers:
+                _scan_make_property_setter_stmts(h.body, env, evaluator, rel, out)
+            _scan_make_property_setter_stmts(stmt.orelse, env, evaluator, rel, out)
+            _scan_make_property_setter_stmts(stmt.finalbody, env, evaluator, rel, out)
+            continue
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            func_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if func_name != "make_property_setter":
+                continue
+            _record_make_property_setter_call(node, env, evaluator, rel, out)
+
+
+def _record_make_property_setter_call(
+    node: ast.Call,
+    env: dict[str, Any],
+    evaluator: Any,
+    rel: str,
+    out: list[PropertySetterMeta],
+) -> None:
+    if node.args and isinstance(node.args[0], ast.Dict):
+        dval = evaluator.eval_expr(node.args[0], env)
+        if isinstance(dval, dict):
+            dt = str(dval.get("doctype") or dval.get("doc_type") or "").strip()
+            prop = str(dval.get("property") or "").strip()
+            if dt and prop:
+                raw_v = dval.get("value")
+                out.append(
+                    PropertySetterMeta(
+                        doctype=dt,
+                        fieldname=str(
+                            dval.get("fieldname") or dval.get("field_name") or ""
+                        ).strip(),
+                        property_name=prop,
+                        value="" if raw_v is None else str(raw_v).strip(),
+                        property_type=str(dval.get("property_type", "") or "").strip(),
+                        source_file=rel,
+                        line=getattr(node, "lineno", 1),
+                    )
+                )
+        return
+
+    pos = [evaluator.eval_expr(a, env) for a in node.args]
+    kw = {k.arg: evaluator.eval_expr(k.value, env) for k in node.keywords if k.arg}
+    dt = str(kw.get("doctype") or (pos[0] if len(pos) > 0 else "") or "").strip()
+    fn = str(kw.get("fieldname") or (pos[1] if len(pos) > 1 else "") or "").strip()
+    prop = str(kw.get("property") or (pos[2] if len(pos) > 2 else "") or "").strip()
+    raw_v = kw.get("value") if "value" in kw else (pos[3] if len(pos) > 3 else "")
+    ptype = str(kw.get("property_type") or (pos[4] if len(pos) > 4 else "") or "").strip()
+    if dt and prop:
+        out.append(
+            PropertySetterMeta(
+                doctype=dt,
+                fieldname=fn,
+                property_name=prop,
+                value="" if raw_v is None else str(raw_v).strip(),
+                property_type=ptype,
+                source_file=rel,
+                line=getattr(node, "lineno", 1),
+            )
+        )
 
 
 def _parse_doctype_dict(
@@ -975,26 +1280,14 @@ def _parse_doctype_dict(
     for fld in raw.get("fields", []) or []:
         if not isinstance(fld, dict):
             continue
-        fieldname = str(fld.get("fieldname", "") or "").strip()
-        fieldtype = str(fld.get("fieldtype", "") or "").strip()
-        options = str(fld.get("options", "") or "").strip()
-        if not fieldname or not fieldtype:
+        fmeta = _field_meta_from_dict(fld, is_custom_field=False, source_file=rel_json)
+        if fmeta is None:
             continue
-        fields.append(
-            DocTypeFieldMeta(
-                fieldname=fieldname,
-                fieldtype=fieldtype,
-                options=options,
-                label=str(fld.get("label", "") or "").strip(),
-                reqd=bool(fld.get("reqd", 0)),
-                read_only=bool(fld.get("read_only", 0)),
-                source_file=rel_json,
-            )
-        )
-        if fieldtype == "Link" and options:
-            link_fields[fieldname] = options
-        elif fieldtype in ("Table", "Table MultiSelect") and options:
-            child_tables[fieldname] = options
+        fields.append(fmeta)
+        if fmeta.fieldtype == "Link" and fmeta.options:
+            link_fields[fmeta.fieldname] = fmeta.options
+        elif fmeta.fieldtype in ("Table", "Table MultiSelect") and fmeta.options:
+            child_tables[fmeta.fieldname] = fmeta.options
 
     perms: list[DocTypePermMeta] = []
     for perm in raw.get("permissions", []) or []:
@@ -1115,9 +1408,7 @@ def _collect_declared_required_apps(root: Path, hooks: HookBindings) -> list[str
             except tomllib.TOMLDecodeError:
                 data = {}
             if isinstance(data, dict):
-                bench_deps = (
-                    data.get("tool", {}).get("bench", {}).get("frappe-dependencies", {})
-                )
+                bench_deps = data.get("tool", {}).get("bench", {}).get("frappe-dependencies", {})
                 if isinstance(bench_deps, dict):
                     for dep_name in bench_deps:
                         if isinstance(dep_name, str):
@@ -1165,70 +1456,113 @@ def _git_head_sha(root: Path) -> str:
     return ""
 
 
-def _collect_module_env(tree: ast.Module) -> dict[str, Any]:
-    env: dict[str, Any] = {}
+def _populate_bindings_from_env(
+    tree: ast.Module,
+    env: dict[str, Any],
+    bindings: HookBindings,
+) -> None:
+    """Populate HookBindings from post-loop evaluated module dict while retaining AST line hints."""
+    ast_nodes: dict[str, tuple[int, ast.AST]] = {}
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            if isinstance(stmt.targets[0], ast.Name):
-                val = _eval_ast_literal(stmt.value, env)
-                if val is not None:
-                    env[stmt.targets[0].id] = val
-    return env
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            ast_nodes[stmt.targets[0].id] = (stmt.lineno, stmt.value)
 
+    req = env.get("required_apps")
+    if isinstance(req, (list, tuple)):
+        bindings.required_apps = [str(x).strip() for x in req if isinstance(x, str) and x.strip()]
 
-def _apply_hook_stmt(stmt: ast.stmt, env: dict[str, Any], bindings: HookBindings) -> None:
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-        return
-    target = stmt.targets[0]
-    if not isinstance(target, ast.Name):
-        return
-    var = target.id
-    val = _eval_ast_literal(stmt.value, env)
-    if val is None:
-        return
+    de = env.get("doc_events")
+    if isinstance(de, dict):
+        ln, node = ast_nodes.get("doc_events", (1, tree))
+        _extract_doc_events(node, de, bindings, default_line=ln)
 
-    if var == "required_apps" and isinstance(val, (list, tuple)):
-        bindings.required_apps = [str(x).strip() for x in val if isinstance(x, str) and x.strip()]
-    elif var == "doc_events" and isinstance(val, dict):
-        _extract_doc_events(stmt.value, val, bindings)
-    elif var in _HOOK_DICT_STR_VARS and isinstance(val, dict):
-        dest = getattr(bindings, var)
-        _extract_str_dict(stmt.value, val, var, dest, bindings.hook_locations)
-    elif var == "extend_doctype_class" and isinstance(val, dict):
-        _extract_list_dict(
-            stmt.value, val, var, bindings.extend_doctype_class, bindings.hook_locations
-        )
-    elif var == "scheduler_events" and isinstance(val, dict):
-        _extract_list_dict(
-            stmt.value,
-            val,
-            var,
-            bindings.scheduler_events,
-            bindings.hook_locations,
-            flatten_nested_dicts=True,
-        )
-    elif var in ("after_install", "after_migrate"):
+    for var in _HOOK_DICT_STR_VARS:
+        val = env.get(var)
+        if isinstance(val, dict):
+            ln, node = ast_nodes.get(var, (1, tree))
+            _extract_str_dict(
+                node, val, var, getattr(bindings, var), bindings.hook_locations, default_line=ln
+            )
+
+    for var in _HOOK_DICT_LIST_VARS:
+        val = env.get(var)
+        if not isinstance(val, dict):
+            continue
+        ln, node = ast_nodes.get(var, (1, tree))
+        if var == "doctype_js":
+            _extract_list_dict(
+                node, val, var, bindings.doctype_js_files, bindings.hook_locations, default_line=ln
+            )
+            for dt, paths in bindings.doctype_js_files.items():
+                if paths:
+                    bindings.doctype_js[dt] = paths[0]
+        elif var == "doctype_list_js":
+            _extract_list_dict(
+                node,
+                val,
+                var,
+                bindings.doctype_list_js_files,
+                bindings.hook_locations,
+                default_line=ln,
+            )
+            for dt, paths in bindings.doctype_list_js_files.items():
+                if paths:
+                    bindings.doctype_list_js[dt] = paths[0]
+        else:
+            _extract_list_dict(
+                node,
+                val,
+                var,
+                getattr(bindings, var) if hasattr(bindings, var) else {},
+                bindings.hook_locations,
+                flatten_nested_dicts=(var == "scheduler_events"),
+                default_line=ln,
+            )
+
+    for var in ("after_install", "after_migrate"):
+        val = env.get(var)
+        if val is None:
+            continue
         items = (
             [val]
             if isinstance(val, str)
-            else (
-                [x for x in val if isinstance(x, str)]
-                if isinstance(val, (list, tuple))
-                else []
-            )
+            else ([x for x in val if isinstance(x, str)] if isinstance(val, (list, tuple)) else [])
         )
         setattr(bindings, var, items)
+        ln = ast_nodes.get(var, (1, tree))[0]
         for item in items:
-            bindings.hook_locations[f"{var}:{item}"] = stmt.lineno
+            bindings.hook_locations[f"{var}:{item}"] = ln
+
+    fx_val = env.get("fixtures")
+    if isinstance(fx_val, (list, tuple)):
+        fx: list[str] = []
+        for item in fx_val:
+            if isinstance(item, str) and item.strip():
+                fx.append(item.strip())
+            elif isinstance(item, dict):
+                dt = str(item.get("dt") or item.get("doctype") or "").strip()
+                if dt:
+                    fx.append(dt)
+        bindings.fixtures = fx
 
 
-def _extract_doc_events(node: ast.AST, val: dict[Any, Any], bindings: HookBindings) -> None:
+def _extract_doc_events(
+    node: ast.AST,
+    val: dict[Any, Any],
+    bindings: HookBindings,
+    *,
+    default_line: int = 1,
+) -> None:
     line_map = _dict_key_lines(node)
     for dt, events in val.items():
         if not isinstance(dt, str) or not isinstance(events, dict):
             continue
         dt_bucket = bindings.doc_events.setdefault(dt, {})
-        dt_line = line_map.get(dt, getattr(node, "lineno", 1))
+        dt_line = line_map.get(dt, default_line)
         for ev_name, handlers in events.items():
             if not isinstance(ev_name, str):
                 continue
@@ -1250,12 +1584,14 @@ def _extract_str_dict(
     kind: str,
     dest: dict[str, str],
     locations: dict[str, int],
+    *,
+    default_line: int = 1,
 ) -> None:
     line_map = _dict_key_lines(node)
     for k, v in val.items():
         if isinstance(k, str) and isinstance(v, str):
             dest[k] = v
-            locations[f"{kind}:{k}:{v}"] = line_map.get(k, getattr(node, "lineno", 1))
+            locations[f"{kind}:{k}:{v}"] = line_map.get(k, default_line)
 
 
 def _extract_list_dict(
@@ -1266,13 +1602,14 @@ def _extract_list_dict(
     locations: dict[str, int],
     *,
     flatten_nested_dicts: bool = False,
+    default_line: int = 1,
 ) -> None:
     line_map = _dict_key_lines(node)
     for k, v in val.items():
         if not isinstance(k, str):
             continue
         if flatten_nested_dicts and isinstance(v, dict):
-            ln = line_map.get(k, getattr(node, "lineno", 1))
+            ln = line_map.get(k, default_line)
             for sub_k, sub_v in v.items():
                 sub_items = (
                     [sub_v]
@@ -1296,7 +1633,7 @@ def _extract_list_dict(
         )
         if items:
             dest[k] = items
-            ln = line_map.get(k, getattr(node, "lineno", 1))
+            ln = line_map.get(k, default_line)
             for item in items:
                 locations[f"{kind}:{k}:{item}"] = ln
 

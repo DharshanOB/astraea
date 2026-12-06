@@ -262,6 +262,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the full Business Flow, Frappe Flow & Logic Markdown.",
     )
     parser.add_argument(
+        "--out-flow-html",
+        default=None,
+        help="Optional output path for the standalone interactive HTML workflow studio.",
+    )
+    parser.add_argument(
         "--out-comments",
         default=None,
         help="Output inline comments JSON (defaults to pr_review_comments.json in pr mode).",
@@ -480,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.out_flow:
         flow_text = report.business_flow_full_md or ""
         Path(args.out_flow).write_text(flow_text, encoding="utf-8")
+    if args.out_flow_html:
+        flow_html = report.business_flow_html or ""
+        Path(args.out_flow_html).write_text(flow_html, encoding="utf-8")
     comments_out: str | None = (
         args.out_comments
         if args.mode == "repo"

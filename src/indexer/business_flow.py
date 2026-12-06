@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from indexer.asset_filter import is_minified_or_built_asset
+from indexer.field_lineage import (
+    DocTypeFieldSpec,
+    FieldLineageExtractor,
+    FieldMovement,
+    FieldPropertyOverride,
+    render_field_flow_mermaid,
+)
 from indexer.frappe_deps import (
     DependencyAppIndex,
     DocTypeMeta,
@@ -17,12 +24,20 @@ from indexer.frappe_deps import (
     resolve_frappe_dependencies,
 )
 from indexer.frappe_process import extract_frappe_process_graph
+from indexer.frappe_state_audit import (
+    CascadeFlowDiagram,
+    CustomStatusLifecycle,
+    DormantDocTypeInfo,
+    FrappeStateAndDormancyAnalyzer,
+)
+from indexer.frappe_static_eval import is_runtime_flow_source
 from indexer.permission_auditor import _is_test_path
 from indexer.process_mining import (
     NEW_SENTINEL,
     ProcessGraph,
     WorkflowSpec,
 )
+from indexer.schema_erd import SchemaGraph, extract_schema_graph
 
 _MAX_FLOW_FILE_BYTES = 512 * 1024
 
@@ -346,6 +361,25 @@ class BusinessFlowReport:
     service_entrypoints: list[FunctionLogicProfile] = field(default_factory=list)
     custom_transitions: list[dict[str, Any]] = field(default_factory=list)
     cycles: list[dict[str, Any]] = field(default_factory=list)
+    field_movements: list[FieldMovement] = field(default_factory=list)
+    field_overrides: list[FieldPropertyOverride] = field(default_factory=list)
+    doctype_field_specs: dict[str, list[DocTypeFieldSpec]] = field(default_factory=dict)
+    hooks_overview: dict[str, Any] = field(default_factory=dict)
+    repo_root: str = ""
+    schema_graph: SchemaGraph | None = None
+    dormant_doctypes: list[DormantDocTypeInfo] = field(default_factory=list)
+    custom_status_lifecycles: list[CustomStatusLifecycle] = field(default_factory=list)
+    cascade_flows: list[CascadeFlowDiagram] = field(default_factory=list)
+
+    def to_field_flow_mermaid(self, *, max_edges: int = 40) -> str:
+        """Render the Field-Level Data Movement Mermaid (`flowchart LR`) diagram."""
+        return render_field_flow_mermaid(self.field_movements, max_edges=max_edges)
+
+    def to_interactive_html(self) -> str:
+        """Render the standalone offline-safe interactive HTML workflow studio."""
+        from indexer.business_flow_html import render_business_flow_html
+
+        return render_business_flow_html(self)
 
     def to_workflow_state_mermaids(self) -> dict[str, str]:
         """Render one Mermaid ``stateDiagram-v2`` per active workflow."""
@@ -392,104 +426,11 @@ class BusinessFlowReport:
             diagrams[wf.name] = "\n".join(lines)
         return diagrams
 
-    def to_business_flowchart_mermaid(self, *, max_edges: int = 45) -> str:
-        """Render clean custom-app end-to-end business flowchart grouped by domain lane."""
-        edges: list[tuple[str, str, str, bool]] = []
-        seen_pairs: set[tuple[str, str]] = set()
-        seen_keys: set[tuple[str, str, str]] = set()
-        setup_noise_prefixes = ("_ensure", "ensure_", "_upsert", "install", "setup")
+    def to_business_flowchart_mermaid(self, *, max_edges: int = 75) -> str:
+        """Render clean semantic-stage flowchart with workflow and guard annotations."""
+        from indexer.frappe_blueprint import FrappeBlueprintRenderer
 
-        for tr in self.custom_transitions:
-            src = str(tr.get("from") or "").strip()
-            dst = str(tr.get("to") or "").strip()
-            kind = str(tr.get("kind") or "Flow").strip()
-            method_full = str(tr.get("method") or "")
-            source_loc = str(tr.get("source") or "")
-            method = method_full.rsplit(".", 1)[-1]
-            is_cust = bool(tr.get("is_custom_app"))
-            if not is_cust and self.doctype_flows:
-                if src not in self.doctype_flows and dst not in self.doctype_flows:
-                    continue
-            if not src or not dst or src in (NEW_SENTINEL, "?") or dst == "?":
-                continue
-            if src == dst and kind not in ("Rework", "WhitelistedAPI"):
-                continue
-            if "/setup/" in source_loc or method.lower().startswith(setup_noise_prefixes):
-                continue
-            lbl = (
-                f"{method} ({kind})"
-                if method and kind in {"HandBuilt", "HookTrigger", "WhitelistedAPI"}
-                else kind
-            )
-            key = (src, dst, lbl)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                seen_pairs.add((src, dst))
-                edges.append((src, dst, lbl, is_cust))
-
-        # Augment edges from extracted doc_creation rules not already represented
-        for dt_name, profile in sorted(self.doctype_flows.items()):
-            for ev_name, handlers in profile.hook_events.items():
-                for h in handlers:
-                    if "/setup/" in h.file_path:
-                        continue
-                    for rule in h.rules:
-                        if rule.kind == "doc_creation" and rule.target_doctype:
-                            if (dt_name, rule.target_doctype) in seen_pairs:
-                                continue
-                            lbl = f"{ev_name}: creates"
-                            key = (dt_name, rule.target_doctype, lbl)
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                seen_pairs.add((dt_name, rule.target_doctype))
-                                edges.append((dt_name, rule.target_doctype, lbl, True))
-            for cm in profile.controller_methods:
-                if "/setup/" in cm.file_path:
-                    continue
-                for rule in cm.rules:
-                    if rule.kind == "doc_creation" and rule.target_doctype:
-                        if (dt_name, rule.target_doctype) in seen_pairs:
-                            continue
-                        lbl = f"{cm.symbol.rsplit('.', 1)[-1]}: creates"
-                        key = (dt_name, rule.target_doctype, lbl)
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            seen_pairs.add((dt_name, rule.target_doctype))
-                            edges.append((dt_name, rule.target_doctype, lbl, True))
-
-        if not edges:
-            return ""
-
-        edges = sorted(edges, key=lambda e: (not e[3], e[0].lower(), e[1].lower()))[:max_edges]
-        nodes_to_lane: dict[str, str] = {}
-        for src, dst, _lbl, _cust in edges:
-            for node_name in (src, dst):
-                if node_name in nodes_to_lane:
-                    continue
-                prof = self.doctype_flows.get(node_name)
-                mod = prof.module if prof is not None else ""
-                nodes_to_lane[node_name] = _domain_lane(node_name, mod)
-
-        by_lane: dict[str, list[str]] = {}
-        for node_name in sorted(nodes_to_lane):
-            by_lane.setdefault(nodes_to_lane[node_name], []).append(node_name)
-
-        lines: list[str] = ["flowchart LR"]
-        for lane_name in sorted(by_lane):
-            lane_id = _mermaid_node_id(f"lane_{lane_name}")
-            lines.append(f'    subgraph {lane_id}["{_mermaid_label(lane_name, 40)}"]')
-            for node_name in by_lane[lane_name]:
-                nid = _mermaid_node_id(node_name)
-                lines.append(f'        {nid}["{_mermaid_label(node_name, 48)}"]')
-            lines.append("    end")
-
-        for src, dst, lbl, is_custom in edges:
-            arrow = "-.->" if is_custom else "-->"
-            lines.append(
-                f'    {_mermaid_node_id(src)} {arrow}|"{_mermaid_label(lbl, 44)}"| '
-                f"{_mermaid_node_id(dst)}"
-            )
-        return "\n".join(lines)
+        return FrappeBlueprintRenderer(self).render_staged_flowchart(max_edges=max_edges)
 
     def to_frappe_lifecycle_mermaid(self, *, max_doctypes: int = 16) -> str:
         """Render a Frappe execution pipeline diagram (Client JS -> Hooks -> Gates -> Targets)."""
@@ -534,9 +475,7 @@ class BusinessFlowReport:
                 lines.append(f'    {js_nid} -->|"client trigger"| {dt_nid}')
 
             if prof.workflow is not None:
-                wf_nid = _node(
-                    f"wf_{prof.workflow.name}", f"Workflow: {prof.workflow.name}"
-                )
+                wf_nid = _node(f"wf_{prof.workflow.name}", f"Workflow: {prof.workflow.name}")
                 lines.append(f'    {dt_nid} -->|"state machine"| {wf_nid}')
 
             for ev_name in sorted(
@@ -585,9 +524,7 @@ class BusinessFlowReport:
                     f"job_{job.symbol}",
                     f"Scheduler [{job.event_or_kind}]: {job_short}",
                 )
-                targets = sorted(
-                    {r.target_doctype for r in job.rules if r.target_doctype}
-                )
+                targets = sorted({r.target_doctype for r in job.rules if r.target_doctype})
                 for tgt in targets[:3]:
                     tgt_nid = _node(f"dt_{tgt}", tgt)
                     lines.append(f'    {job_nid} -.->|"updates/notifies"| {tgt_nid}')
@@ -606,22 +543,30 @@ class BusinessFlowReport:
             "doctype_flow_count": len(self.doctype_flows),
             "workflow_count": len(self.workflows),
             "workflow_names": [w.name for w in self.workflows],
-            "doc_event_doctype_count": sum(
-                1 for d in self.doctype_flows.values() if d.hook_events
-            ),
+            "doc_event_doctype_count": sum(1 for d in self.doctype_flows.values() if d.hook_events),
             "doctype_js_count": len(self.client_flows),
             "override_count": sum(len(d.class_overrides) for d in self.doctype_flows.values()),
             "whitelisted_api_count": len(self.whitelisted_apis),
             "scheduler_job_count": len(self.scheduler_jobs),
             "extracted_logic_rule_count": all_rules_count,
             "service_entrypoint_count": len(self.service_entrypoints),
+            "field_movement_count": len(self.field_movements),
+            "field_override_count": len(self.field_overrides),
+            "field_spec_count": sum(len(v) for v in self.doctype_field_specs.values()),
+            "schema_entity_count": len(self.schema_graph.entities) if self.schema_graph else 0,
+            "dormant_doctype_count": len(self.dormant_doctypes),
+            "status_lifecycle_count": len(self.custom_status_lifecycles),
+            "cascade_flow_count": len(self.cascade_flows),
         }
 
     def to_full_markdown(self) -> str:
-        """Render the complete standalone Business Flow, Frappe Flow & Logic Markdown report."""
+        """Render complete Business Flow, ERD Architecture, Lifecycle & Domain Logic report."""
+        from indexer.frappe_blueprint import FrappeBlueprintRenderer
+
         summary = self.to_summary_dict()
+        renderer = FrappeBlueprintRenderer(self)
         lines: list[str] = [
-            "# Full Business Flow, Frappe Execution Lifecycle & Domain Logic",
+            "# Full Business Flow, ERD Architecture, Execution Lifecycle & Domain Logic",
             "",
             f"- **Apps Analyzed:** {', '.join(f'`{a}`' for a in self.app_names) or 'standalone'}",
         ]
@@ -633,45 +578,28 @@ class BusinessFlowReport:
             [
                 f"- **DocTypes / Models with Lifecycle Flow:** {summary['doctype_flow_count']} | "
                 f"**Workflows:** {summary['workflow_count']} | "
-                f"**`doc_events` DocTypes:** {summary['doc_event_doctype_count']}",
+                f"**`doc_events` DocTypes:** {summary['doc_event_doctype_count']} | "
+                f"**Schema Entities:** {summary['schema_entity_count']}",
                 f"- **Client Scripts (`doctype_js`):** {summary['doctype_js_count']} | "
                 f"**`@frappe.whitelist` APIs:** {summary['whitelisted_api_count']} | "
                 f"**Scheduler Jobs:** {summary['scheduler_job_count']} | "
                 f"**Extracted Business Logic Rules:** {summary['extracted_logic_rule_count']}",
+                f"- **Field-Level Movements:** {summary['field_movement_count']} | "
+                f"**Field Property Overrides:** {summary['field_override_count']} | "
+                f"**Indexed Field Specs:** {summary['field_spec_count']} | "
+                f"**Dormant / Retired DocTypes:** {summary['dormant_doctype_count']}",
                 "",
             ]
         )
+        renderer.render_verification_callout(lines)
 
         bf_mermaid = self.to_business_flowchart_mermaid()
-        if bf_mermaid:
-            lines.extend(
-                [
-                    "## 1. End-to-End Business Process Flow (Custom App & Linked Stages)",
-                    "",
-                    "```mermaid",
-                    bf_mermaid,
-                    "```",
-                    "",
-                ]
-            )
-
-        if self.cycles:
-            lines.extend(
-                [
-                    "### Discovered Process Cycles",
-                    "",
-                    "| Cycle ID | Title | Anchor | Kind | Members |",
-                    "| :--- | :--- | :--- | :--- | :--- |",
-                ]
-            )
-            for cyc in self.cycles:
-                members = ", ".join(str(m) for m in (cyc.get("members") or [])[:10])
-                kind_lbl = "Emergent" if cyc.get("is_emergent") else "Standard"
-                lines.append(
-                    f"| `{cyc.get('cycle_id', '')}` | {cyc.get('title', '')} | "
-                    f"`{cyc.get('anchor', '')}` | {kind_lbl} | {members} |"
-                )
-            lines.append("")
+        if bf_mermaid or (self.schema_graph and self.schema_graph.entities):
+            lines.extend(["## 1. End-to-End Business Process Flow & Document Flowchart", ""])
+            if bf_mermaid:
+                lines.extend(["```mermaid", bf_mermaid, "```", ""])
+            renderer.render_filtered_cycles(lines)
+            renderer.render_erd_subsections(lines)
 
         lc_mermaid = self.to_frappe_lifecycle_mermaid()
         if lc_mermaid:
@@ -703,9 +631,7 @@ class BusinessFlowReport:
             if ev_parts or prof.class_overrides or prof.client_triggers or prof.permission_hooks:
                 perm_s = ", ".join(f"`{p}`" for p in prof.permission_hooks) or "-"
                 ev_str = "; ".join(ev_parts) or "-"
-                hook_rows.append(
-                    f"| `{dt_name}` | {ev_str} | {overrides_s} | {js_s} | {perm_s} |"
-                )
+                hook_rows.append(f"| `{dt_name}` | {ev_str} | {overrides_s} | {js_s} | {perm_s} |")
         if hook_rows:
             lines.extend(
                 [
@@ -719,31 +645,9 @@ class BusinessFlowReport:
                 ]
             )
 
-        # Workflows
+        # Workflows, Status Lifecycles, and Multi-DocType Cascades
         wf_mermaids = self.to_workflow_state_mermaids()
-        if self.workflows:
-            lines.extend(["## 3. Approval Workflows & State Machines", ""])
-            for wf in self.workflows:
-                lines.append(f"### {wf.name} (`{wf.doctype}`)")
-                lines.append("")
-                if wf.states:
-                    lines.append(f"**States:** {' -> '.join(f'`{s}`' for s in wf.states)}")
-                    lines.append("")
-                diag = wf_mermaids.get(wf.name, "")
-                if diag:
-                    lines.extend(["```mermaid", diag, "```", ""])
-                lines.extend(
-                    [
-                        "| From State | Action | Next State | Allowed Roles | Condition |",
-                        "| :--- | :--- | :--- | :--- | :--- |",
-                    ]
-                )
-                for tr in wf.transitions:
-                    lines.append(
-                        f"| `{tr.state}` | **{tr.action}** | `{tr.next_state}` | "
-                        f"{tr.allowed_role or '-'} | `{tr.condition or '-'}` |"
-                    )
-                lines.append("")
+        renderer.render_grouped_workflows_section(lines, wf_mermaids)
 
         # Per-DocType Business Logic Breakdown
         if self.doctype_flows:
@@ -770,18 +674,12 @@ class BusinessFlowReport:
                             if ct.custom_buttons
                             else ""
                         )
-                        + (
-                            f"; calls=`{', '.join(ct.server_calls)}`"
-                            if ct.server_calls
-                            else ""
-                        )
+                        + (f"; calls=`{', '.join(ct.server_calls)}`" if ct.server_calls else "")
                         + (f"; routes=`{', '.join(ct.routes)}`" if ct.routes else "")
                     )
 
                 for cm in prof.controller_methods:
-                    rules_txt = (
-                        f" — {len(cm.rules)} rule(s)" if cm.rules else ""
-                    )
+                    rules_txt = f" — {len(cm.rules)} rule(s)" if cm.rules else ""
                     lines.append(
                         f"- **Controller `{cm.symbol}`** (`{cm.file_path}:{cm.line_start}`)"
                         + (f": {cm.docstring}" if cm.docstring else "")
@@ -830,9 +728,10 @@ class BusinessFlowReport:
             for api in self.whitelisted_apis[:60]:
                 guest_s = "YES" if api.allow_guest else "No"
                 rule_s = "; ".join(r.summary for r in api.rules[:3]) or api.docstring or "-"
+                escaped_rule = rule_s.replace("|", "\\|")
                 lines.append(
                     f"| `{api.symbol}` | `{api.file_path}:{api.line_start}` | "
-                    f"{guest_s} | {rule_s.replace('|', '/')} |"
+                    f"{guest_s} | {escaped_rule} |"
                 )
             lines.append("")
 
@@ -847,6 +746,49 @@ class BusinessFlowReport:
                 for r in item.rules[:6]:
                     lines.append(f"  - `[{r.kind}]` {r.summary} (`{r.file_path}:{r.line}`)")
             lines.append("")
+
+        if self.field_movements or self.field_overrides:
+            lines.extend(["## 7. Field-Level Data Movements, Frappe Field Specs & Overrides", ""])
+            ff_mermaid = self.to_field_flow_mermaid(max_edges=40)
+            if ff_mermaid:
+                lines.extend(["```mermaid", ff_mermaid, "```", ""])
+            if self.field_movements:
+                lines.extend(
+                    [
+                        "### Field-Level Carries Across Documents",
+                        "",
+                        "| Source (`DocType.field`) | Target (`DocType.field`) | Fieldtypes | "
+                        "Mechanism | `hooks.py` / Trigger | Source |",
+                        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+                    ]
+                )
+                for mv in self.field_movements[:120]:
+                    ft_s = f"`{mv.source_fieldtype or '-'}` -> `{mv.target_fieldtype or '-'}`"
+                    lines.append(
+                        f"| `{mv.source_doctype}.{mv.source_field}` | "
+                        f"`{mv.target_doctype}.{mv.target_field}` | {ft_s} | "
+                        f"`{mv.mechanism}` | `{mv.hook_or_trigger}` | "
+                        f"`{mv.file_path}:{mv.line}` |"
+                    )
+                lines.append("")
+            if self.field_overrides:
+                lines.extend(
+                    [
+                        "### Property Setters, Dynamic Expressions & JS Field Overrides",
+                        "",
+                        "| DocType | Field | Property | Base | Override | Source Kind | Location |",
+                        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                    ]
+                )
+                for ov in self.field_overrides[:100]:
+                    base_clean = " / ".join(ov.base_value.splitlines()).replace("|", r"\|")
+                    val_clean = " / ".join(ov.override_value.splitlines()).replace("|", r"\|")
+                    lines.append(
+                        f"| `{ov.doctype}` | `{ov.fieldname}` | `{ov.property_name}` | "
+                        f"`{base_clean}` | `{val_clean}` | {ov.source_kind} | "
+                        f"`{ov.file_path}:{ov.line}` |"
+                    )
+                lines.append("")
 
         if not self.is_frappe and self.service_entrypoints:
             lines.extend(
@@ -865,6 +807,7 @@ class BusinessFlowReport:
                     lines.append(f"  - `[{r.kind}]` {r.summary} (`{r.file_path}:{r.line}`)")
             lines.append("")
 
+        renderer.render_source_verification_index(lines)
         return "\n".join(lines).strip() + "\n"
 
     def to_prompt_summary(
@@ -885,7 +828,9 @@ class BusinessFlowReport:
             f"Client JS: {summary['doctype_js_count']} | "
             f"Whitelisted APIs: {summary['whitelisted_api_count']} | "
             f"Scheduler Jobs: {summary['scheduler_job_count']} | "
-            f"Extracted Logic Rules: {summary['extracted_logic_rule_count']}"
+            f"Extracted Logic Rules: {summary['extracted_logic_rule_count']} | "
+            f"Field Movements: {summary['field_movement_count']} | "
+            f"Field Overrides: {summary['field_override_count']}"
         ]
 
         if self.workflows:
@@ -901,13 +846,7 @@ class BusinessFlowReport:
         ordered_flows = sorted(
             self.doctype_flows.values(),
             key=lambda d: (
-                0
-                if focus_norm
-                and any(
-                    r.file_path in focus_norm
-                    for r in d.all_rules()
-                )
-                else 1,
+                0 if focus_norm and any(r.file_path in focus_norm for r in d.all_rules()) else 1,
                 -(len(d.hook_events) + len(d.all_rules())),
                 d.doctype.lower(),
             ),
@@ -948,6 +887,23 @@ class BusinessFlowReport:
             for job in [*self.scheduler_jobs[:6], *self.install_migrate_hooks[:4]]:
                 parts.append(
                     f"- `{job.event_or_kind}` -> `{job.symbol}` ({job.file_path}:{job.line_start})"
+                )
+
+        if self.field_movements:
+            parts.append("### Field-Level Movements Across Documents")
+            for mv in self.field_movements[:25]:
+                parts.append(
+                    f"- `{mv.source_doctype}.{mv.source_field}` -> "
+                    f"`{mv.target_doctype}.{mv.target_field}` "
+                    f"[{mv.mechanism} via {mv.hook_or_trigger}] ({mv.file_path}:{mv.line})"
+                )
+
+        if self.field_overrides:
+            parts.append("### Frappe Field Overrides & Dynamic Properties")
+            for ov in self.field_overrides[:20]:
+                parts.append(
+                    f"- `{ov.doctype}.{ov.fieldname}`.{ov.property_name} = `{ov.override_value}` "
+                    f"[{ov.source_kind}] ({ov.file_path}:{ov.line})"
                 )
 
         if self.whitelisted_apis:
@@ -1369,16 +1325,26 @@ def _extract_balanced_braces(text: str, open_idx: int) -> str:
 
 def _extract_client_triggers(
     repo_root: Path,
-    hooks: HookBindings | None,
+    hooks_list: list[HookBindings],
+    known_doctypes: set[str] | frozenset[str] = frozenset(),
 ) -> list[ClientTriggerFlow]:
     """Scan non-minified JS/TS client files for ``frappe.ui.form.on`` triggers & buttons."""
-    js_to_dt: dict[str, str] = {}
-    if hooks is not None:
-        for dt, rel_js in hooks.doctype_js.items():
-            js_to_dt[rel_js.replace("\\", "/").lstrip("./")] = dt
-        for dt, rel_js in hooks.doctype_list_js.items():
-            js_to_dt[rel_js.replace("\\", "/").lstrip("./")] = dt
+    js_to_dts: dict[str, list[str]] = {}
+    for hooks in hooks_list:
+        for dt, paths in hooks.all_doctype_js().items():
+            for rel_js in paths:
+                norm = rel_js.replace("\\", "/").lstrip("./")
+                bucket = js_to_dts.setdefault(norm, [])
+                if dt not in bucket:
+                    bucket.append(dt)
+        for dt, paths in hooks.all_doctype_list_js().items():
+            for rel_js in paths:
+                norm = rel_js.replace("\\", "/").lstrip("./")
+                bucket = js_to_dts.setdefault(norm, [])
+                if dt not in bucket:
+                    bucket.append(dt)
 
+    known_set = set(known_doctypes)
     flows: list[ClientTriggerFlow] = []
     for dirpath, dirnames, filenames in os.walk(repo_root, topdown=True, followlinks=False):
         dirnames[:] = sorted(
@@ -1420,6 +1386,8 @@ def _extract_client_triggers(
                 seen_dts: set[str] = set()
                 for m in form_matches:
                     dt_name = m.group(1).strip()
+                    if dt_name == "*":
+                        continue
                     block = _extract_balanced_braces(text, m.end() - 1)
                     events = sorted(
                         {
@@ -1445,15 +1413,21 @@ def _extract_client_triggers(
                         )
                     )
             else:
-                hinted_dt = ""
-                for mapped_suffix, dt in js_to_dt.items():
+                hinted_dts: list[str] = []
+                for mapped_suffix, dts in js_to_dts.items():
                     if rel.endswith(mapped_suffix):
-                        hinted_dt = dt
-                        break
-                if hinted_dt or buttons or calls:
+                        for dt in dts:
+                            if dt not in hinted_dts:
+                                hinted_dts.append(dt)
+                # Never fabricate fake DocTypes from shared utility filenames like `ticket_origin`.
+                if not hinted_dts:
+                    stem_title = Path(rel).stem.replace("_", " ").title()
+                    if stem_title in known_set:
+                        hinted_dts.append(stem_title)
+                for h_dt in hinted_dts:
                     flows.append(
                         ClientTriggerFlow(
-                            doctype=hinted_dt or Path(rel).stem,
+                            doctype=h_dt,
                             file_path=rel,
                             events=[],
                             custom_buttons=buttons,
@@ -1469,8 +1443,9 @@ def extract_business_flow(
     *,
     dep_index: DependencyAppIndex | None = None,
     process_graph: ProcessGraph | None = None,
+    schema_graph: SchemaGraph | None = None,
 ) -> BusinessFlowReport:
-    """Extract full business flow, Frappe lifecycle/hooks/workflows, and AST logic rules."""
+    """Extract full business flow, Frappe lifecycle/workflows, ERD schema, and AST logic rules."""
     root = Path(repo_root).resolve()
     if not root.exists():
         return BusinessFlowReport()
@@ -1480,6 +1455,12 @@ def extract_business_flow(
             dep_index = resolve_frappe_dependencies(root, fetch_deps=False)
         except Exception:
             dep_index = None
+
+    if schema_graph is None:
+        try:
+            schema_graph = extract_schema_graph(root, dep_index=dep_index)
+        except Exception:
+            schema_graph = None
 
     if (
         process_graph is None
@@ -1491,11 +1472,12 @@ def extract_business_flow(
         except Exception:
             process_graph = None
 
-    is_frappe = bool(
-        dep_index is not None and (dep_index.hooks_by_app or dep_index.doctypes)
-    )
+    is_frappe = bool(dep_index is not None and (dep_index.hooks_by_app or dep_index.doctypes))
     if not is_frappe:
-        return _extract_non_frappe_flow(root)
+        non_frappe = _extract_non_frappe_flow(root)
+        non_frappe.repo_root = str(root)
+        non_frappe.schema_graph = schema_graph
+        return non_frappe
 
     assert dep_index is not None
     custom_apps = [a for a in dep_index.apps if a.is_custom]
@@ -1519,13 +1501,16 @@ def extract_business_flow(
                 workflows_by_dt.setdefault(pnode.doctype, pnode.workflow)
     workflows = sorted(workflows_by_dt.values(), key=lambda w: w.name.lower())
 
-    primary_hooks: HookBindings | None = None
-    for app_name in custom_app_names:
-        if app_name in dep_index.hooks_by_app:
-            primary_hooks = dep_index.hooks_by_app[app_name]
-            break
-
-    client_flows = _extract_client_triggers(root, primary_hooks)
+    custom_hooks_list = [
+        dep_index.hooks_by_app[app_name]
+        for app_name in custom_app_names
+        if app_name in dep_index.hooks_by_app
+    ]
+    client_flows = _extract_client_triggers(
+        root,
+        custom_hooks_list,
+        known_doctypes=set(dep_index.doctypes.keys()),
+    )
     client_by_dt: dict[str, list[ClientTriggerFlow]] = {}
     for cf in client_flows:
         client_by_dt.setdefault(cf.doctype, []).append(cf)
@@ -1535,19 +1520,17 @@ def extract_business_flow(
     for dt_name, dt_meta in dep_index.doctypes.items():
         if dt_meta.app in custom_app_names:
             touched_doctypes.add(dt_name)
-    for app_name in custom_app_names:
-        hooks = dep_index.hooks_by_app.get(app_name)
-        if hooks is None:
-            continue
+    for hooks in custom_hooks_list:
         touched_doctypes.update(dt for dt in hooks.doc_events if dt != "*")
         touched_doctypes.update(hooks.override_doctype_class.keys())
         touched_doctypes.update(hooks.extend_doctype_class.keys())
-        touched_doctypes.update(hooks.doctype_js.keys())
+        touched_doctypes.update(hooks.all_doctype_js().keys())
+        touched_doctypes.update(hooks.all_doctype_list_js().keys())
         touched_doctypes.update(hooks.permission_query_conditions.keys())
         touched_doctypes.update(hooks.has_permission.keys())
     touched_doctypes.update(workflows_by_dt.keys())
     for cf in client_flows:
-        if cf.doctype in dep_index.doctypes or cf.events or cf.custom_buttons:
+        if cf.doctype in dep_index.doctypes or cf.events:
             touched_doctypes.add(cf.doctype)
 
     doctype_flows: dict[str, DocTypeFlowProfile] = {}
@@ -1555,9 +1538,7 @@ def extract_business_flow(
         meta: DocTypeMeta | None = dep_index.doctypes.get(dt_name)
         is_custom_dt = bool(meta is not None and meta.app in custom_app_names)
         app_name = (
-            meta.app
-            if meta is not None
-            else (custom_app_names[0] if custom_app_names else "")
+            meta.app if meta is not None else (custom_app_names[0] if custom_app_names else "")
         )
         module_name = meta.module if meta is not None else _domain_lane(dt_name)
 
@@ -1583,6 +1564,14 @@ def extract_business_flow(
                 events_map = hb.doc_events.get(ev_dt, {})
                 for ev_name, dotted_list in events_map.items():
                     for dotted in dotted_list:
+                        if ev_dt == "*" and not _wildcard_applies_to_doctype(
+                            ast_cache,
+                            dotted=dotted,
+                            dt_name=dt_name,
+                            meta=meta,
+                            workflows_by_dt=workflows_by_dt,
+                        ):
+                            continue
                         prof = _resolve_and_analyze_dotted(
                             ast_cache,
                             dotted=dotted,
@@ -1690,8 +1679,35 @@ def extract_business_flow(
                         )
                     )
 
+    lineage = FieldLineageExtractor(
+        repo_root=root,
+        dep_index=dep_index,
+        custom_app_names=custom_app_names,
+        touched_doctypes=touched_doctypes,
+    ).extract()
+
+    raw_transitions: list[dict[str, Any]] = []
+    if process_graph is not None:
+        raw_transitions = list(
+            process_graph.to_summary_dict(max_transitions=400).get("transitions") or []
+        )
+    filtered_transitions = [
+        tr
+        for tr in raw_transitions
+        if tr.get("is_custom_app")
+        and str(tr.get("from") or "").strip().lower() not in (NEW_SENTINEL, "?", "")
+        and is_runtime_flow_source(str(tr.get("source") or ""))
+    ]
+    if not filtered_transitions:
+        filtered_transitions = [
+            tr
+            for tr in raw_transitions
+            if str(tr.get("from") or "").strip().lower() not in (NEW_SENTINEL, "?", "")
+            and is_runtime_flow_source(str(tr.get("source") or ""))
+        ]
+
     proc_summary = process_graph.to_summary_dict(max_transitions=120) if process_graph else {}
-    return BusinessFlowReport(
+    report = BusinessFlowReport(
         is_frappe=True,
         app_names=custom_app_names,
         dependency_apps=dep_app_names,
@@ -1701,9 +1717,52 @@ def extract_business_flow(
         scheduler_jobs=scheduler_jobs,
         install_migrate_hooks=install_migrate_hooks,
         client_flows=client_flows,
-        custom_transitions=list(proc_summary.get("transitions") or []),
+        custom_transitions=filtered_transitions[:160],
         cycles=list(proc_summary.get("cycles") or []),
+        field_movements=lineage.field_movements,
+        field_overrides=lineage.field_overrides,
+        doctype_field_specs=lineage.doctype_field_specs,
+        hooks_overview=lineage.hooks_overview,
+        repo_root=str(root),
+        schema_graph=schema_graph,
     )
+    try:
+        state_audit = FrappeStateAndDormancyAnalyzer(root, report, dep_index)
+        report.dormant_doctypes = state_audit.detect_dormant_doctypes()
+        report.custom_status_lifecycles = state_audit.extract_custom_status_lifecycles()
+        report.cascade_flows = state_audit.extract_cascade_flows()
+    except Exception:
+        pass
+    return report
+
+
+def _wildcard_applies_to_doctype(
+    ast_cache: _ModuleASTCache,
+    *,
+    dotted: str,
+    dt_name: str,
+    meta: DocTypeMeta | None,
+    workflows_by_dt: dict[str, WorkflowSpec],
+) -> bool:
+    """Avoid spraying wildcard `doc_events['*']` workflow guards on unrelated tables."""
+    resolved = ast_cache.resolve_dotted_module_file(dotted)
+    if resolved is None:
+        return bool(dt_name in workflows_by_dt or (meta and meta.is_submittable))
+    py_path, fn_name = resolved
+    ast_cache.parse(py_path)
+    fn_node = ast_cache._funcs.get(py_path, {}).get(fn_name)
+    if fn_node is None:
+        return True
+    src_low = ast.unparse(fn_node).lower()
+    if any(k in src_low for k in ("workflow_state", "approval", "docstatus", "direct_submit")):
+        if meta is not None and meta.istable:
+            return False
+        if dt_name in workflows_by_dt:
+            return True
+        if "approval" in dotted.lower():
+            return False
+        return bool(meta and meta.is_submittable)
+    return not (meta is not None and meta.istable)
 
 
 def _iter_custom_python(app_root: Path) -> list[Path]:

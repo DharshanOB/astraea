@@ -97,7 +97,7 @@ class FrappeProcessExtractor:
                     if fname.endswith(".json"):
                         self._parse_workflow_json(fpath)
                     elif fname.endswith(".py") and app.is_custom:
-                        self._parse_workflow_python(fpath)
+                        self._parse_workflow_python(fpath, app_root=root, app_name=app.name)
 
     def _parse_workflow_json(self, fpath: Path) -> None:
         try:
@@ -144,7 +144,13 @@ class FrappeProcessExtractor:
                 transitions=rules,
             )
 
-    def _parse_workflow_python(self, py_path: Path) -> None:
+    def _parse_workflow_python(
+        self,
+        py_path: Path,
+        *,
+        app_root: Path | None = None,
+        app_name: str = "",
+    ) -> None:
         try:
             text = py_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -154,16 +160,13 @@ class FrappeProcessExtractor:
         tree = _safe_parse(text, py_path)
         if tree is None:
             return
-        env: dict[str, Any] = _collect_simple_env(tree)
-        for stmt in tree.body:
-            if (
-                isinstance(stmt, ast.AnnAssign)
-                and isinstance(stmt.target, ast.Name)
-                and stmt.value is not None
-            ):
-                val = _ast_eval_permissive(stmt.value, env)
-                if val is not None:
-                    env[stmt.target.id] = val
+        from indexer.frappe_static_eval import FrappeStaticEvaluator
+
+        evaluator = FrappeStaticEvaluator(app_root=app_root, app_name=app_name)
+        env: dict[str, Any] = evaluator.evaluate_module(tree)
+
+        # 0) Dict-list workflow definitions (e.g. WORKFLOW_DEFINITIONS = [{"doctype": ...}])
+        self._parse_dict_workflow_specs(tree, env, evaluator)
 
         # 1) Multi-workflow tuple-spec pattern inside setup functions or module globals:
         #    specs = (("Workflow Name", "DocType", "state_field", STATES, TRANSITIONS), ...)
@@ -175,7 +178,7 @@ class FrappeProcessExtractor:
             for sub in ast.walk(fn_node):
                 if isinstance(sub, ast.Assign) and len(sub.targets) == 1:
                     if isinstance(sub.targets[0], ast.Name):
-                        val = _ast_eval_permissive(sub.value, fn_env)
+                        val = evaluator.eval_expr(sub.value, fn_env)
                         if val is not None:
                             fn_env[sub.targets[0].id] = val
                             local_vals.append(val)
@@ -184,12 +187,12 @@ class FrappeProcessExtractor:
                     and isinstance(sub.target, ast.Name)
                     and sub.value is not None
                 ):
-                    val = _ast_eval_permissive(sub.value, fn_env)
+                    val = evaluator.eval_expr(sub.value, fn_env)
                     if val is not None:
                         fn_env[sub.target.id] = val
                         local_vals.append(val)
                 elif isinstance(sub, ast.Call) and len(sub.args) >= 5:
-                    arg_tuple = tuple(_ast_eval_permissive(a, fn_env) for a in sub.args[:5])
+                    arg_tuple = tuple(evaluator.eval_expr(a, fn_env) for a in sub.args[:5])
                     local_vals.append([arg_tuple])
 
         for candidate in local_vals:
@@ -314,6 +317,58 @@ class FrappeProcessExtractor:
             ),
         )
 
+    def _parse_dict_workflow_specs(
+        self,
+        tree: ast.Module,
+        env: dict[str, Any],
+        evaluator: Any,
+    ) -> None:
+        """Extract programmatic Workflow specs stored as lists of configuration dicts."""
+        approved_default = str(env.get("APPROVED") or "Approved")
+        cancelled_state = str(env.get("CANCELLED") or "Cancelled")
+        template_edges = _collect_template_transition_calls(tree, env, evaluator)
+
+        for val in env.values():
+            if not isinstance(val, (list, tuple)) or not val:
+                continue
+            for item in val:
+                if not isinstance(item, dict):
+                    continue
+                dt_name = str(item.get("doctype") or item.get("document_type") or "").strip()
+                wf_name = str(item.get("workflow_name") or item.get("name") or "").strip()
+                if not (dt_name and wf_name):
+                    continue
+                if "approvers" not in item and "transitions" not in item and "states" not in item:
+                    continue
+
+                approved_state = str(item.get("approved_state") or approved_default).strip()
+                explicit_states = _parse_workflow_state_list(item.get("states"))
+                extra_states = [
+                    str(s).strip()
+                    for s in (item.get("extra_states") or [])
+                    if isinstance(s, str) and s.strip()
+                ]
+                states = explicit_states or list(
+                    dict.fromkeys(
+                        ["Draft", approved_state, *extra_states, "Rejected", cancelled_state]
+                    )
+                )
+
+                rules = _parse_explicit_dict_transitions(item.get("transitions"))
+                if not rules:
+                    rules = _synthesize_approval_transitions(
+                        item=item,
+                        approved_state=approved_state,
+                        template_edges=template_edges,
+                    )
+                if rules:
+                    self._workflows_by_doctype[dt_name] = WorkflowSpec(
+                        name=wf_name,
+                        doctype=dt_name,
+                        states=states,
+                        transitions=rules,
+                    )
+
     def _register_doctype_nodes(self) -> None:
         for dt_name, meta in self.dep_index.doctypes.items():
             cls_name = _doctype_to_class_name(dt_name)
@@ -321,9 +376,7 @@ class FrappeProcessExtractor:
                 self._class_to_doctype[cls_name] = dt_name
             if meta.istable:
                 continue
-            roles = sorted(
-                {p.role for p in meta.permissions if p.permlevel == 0 and p.role}
-            )
+            roles = sorted({p.role for p in meta.permissions if p.permlevel == 0 and p.role})
             lane, lane_source = _assign_lane(dt_name, roles, meta.module)
             is_custom = meta.app in self.graph.custom_app_names or (
                 meta.app not in STANDARD_FRAPPE_APPS
@@ -381,6 +434,8 @@ class FrappeProcessExtractor:
     def _index_hooks_and_overrides(self) -> None:
         for _app_name, bindings in self.dep_index.hooks_by_app.items():
             for dt, events in bindings.doc_events.items():
+                if dt == "*":
+                    continue
                 for ev, handlers in events.items():
                     for dotted in handlers:
                         self._hook_handler_to_doctypes.setdefault(dotted, []).append((dt, ev))
@@ -397,6 +452,7 @@ class FrappeProcessExtractor:
                     self._class_to_doctype[cls_short] = dt
 
     def _scan_python_flows(self) -> None:
+        self._register_helper_class_links()
         for app in self.dep_index.apps:
             if not app.is_custom and not self.include_dependency_flows:
                 continue
@@ -413,11 +469,7 @@ class FrappeProcessExtractor:
                     text = py_path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                if (
-                    "get_mapped_doc" not in text
-                    and "new_doc" not in text
-                    and "get_doc" not in text
-                ):
+                if "get_mapped_doc" not in text and "new_doc" not in text and "get_doc" not in text:
                     continue
                 tree = _safe_parse(text, py_path)
                 if tree is None:
@@ -442,9 +494,7 @@ class FrappeProcessExtractor:
                         is_custom=is_custom,
                     )
             if not app.is_custom and cache_file is not None:
-                self._save_cached_app_transitions(
-                    cache_file, self.graph.transitions[before_count:]
-                )
+                self._save_cached_app_transitions(cache_file, self.graph.transitions[before_count:])
 
     def _proc_cache_file(self, app: ResolvedApp) -> Path | None:
         if not self.dep_index.cache_dir or not app.commit_sha:
@@ -452,8 +502,34 @@ class FrappeProcessExtractor:
         return (
             Path(self.dep_index.cache_dir)
             / "dep_index"
-            / f"{app.name}-proc-{app.commit_sha[:12]}.json"
+            / f"{app.name}-proc-v2-{app.commit_sha[:12]}.json"
         )
+
+    def _register_helper_class_links(self) -> None:
+        """Propagate source DocType when a DocType controller instantiates HelperClass(self)."""
+        for dt_name, meta in self.dep_index.doctypes.items():
+            if not meta.controller_file:
+                continue
+            ctrl_path = Path(meta.controller_file)
+            if not ctrl_path.is_file():
+                continue
+            try:
+                tree = ast.parse(
+                    ctrl_path.read_text(encoding="utf-8", errors="replace"),
+                    filename=str(ctrl_path),
+                )
+            except (OSError, SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "self"
+                ):
+                    short = _call_short_name(node.func)
+                    if short and short[0].isupper():
+                        self._class_to_doctype.setdefault(short, dt_name)
 
     def _load_cached_app_transitions(self, cache_file: Path, app: ResolvedApp) -> bool:
         try:
@@ -482,9 +558,7 @@ class FrappeProcessExtractor:
     ) -> None:
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(
-                json.dumps([asdict(t) for t in transitions]), encoding="utf-8"
-            )
+            cache_file.write_text(json.dumps([asdict(t) for t in transitions]), encoding="utf-8")
         except OSError:
             pass
 
@@ -939,13 +1013,10 @@ def _parse_workflow_condition(cond: str) -> tuple[str | None, str | None, Any]:
 
 
 def _iter_python_files(root: Path, *, is_custom: bool) -> list[Path]:
+    del is_custom
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in _SKIP_DIRS and (is_custom or d not in ("test", "tests"))
-        ]
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and d not in ("test", "tests")]
         for fname in filenames:
             if (
                 fname.endswith(".py")
@@ -954,6 +1025,131 @@ def _iter_python_files(root: Path, *, is_custom: bool) -> list[Path]:
             ):
                 out.append(Path(dirpath) / fname)
     return out
+
+
+def _collect_template_transition_calls(
+    tree: ast.Module,
+    env: dict[str, Any],
+    evaluator: Any,
+) -> list[tuple[str, str, str]]:
+    """Collect static `_transition(state, action, next_state, ...)` patterns in setup builders."""
+    found: list[tuple[str, str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or len(node.args) < 3:
+            continue
+        if _call_short_name(node.func) not in (
+            "_transition",
+            "make_transition",
+            "append_transition",
+        ):
+            continue
+        s0 = _literal_str(node.args[0])
+        act = _literal_str(node.args[1])
+        s1_raw = node.args[2]
+        s1 = _literal_str(s1_raw) or (
+            "{approved}"
+            if isinstance(s1_raw, ast.Name) and "approved" in s1_raw.id.lower()
+            else None
+        )
+        if not s1 and isinstance(s1_raw, ast.Name):
+            eval_s1 = evaluator.eval_expr(s1_raw, env)
+            if isinstance(eval_s1, str):
+                s1 = eval_s1
+        if s0 and act and s1:
+            pair = (s0, act, s1)
+            if pair not in found:
+                found.append(pair)
+    return found
+
+
+def _parse_workflow_state_list(raw_states: Any) -> list[str]:
+    states: list[str] = []
+    if not isinstance(raw_states, (list, tuple)):
+        return states
+    for st in raw_states:
+        if isinstance(st, (list, tuple)) and st and isinstance(st[0], str):
+            states.append(st[0])
+        elif isinstance(st, dict) and st.get("state"):
+            states.append(str(st["state"]))
+        elif isinstance(st, str) and st.strip():
+            states.append(st.strip())
+    return states
+
+
+def _parse_explicit_dict_transitions(raw_trans: Any) -> list[WorkflowTransitionRule]:
+    rules: list[WorkflowTransitionRule] = []
+    if not isinstance(raw_trans, (list, tuple)):
+        return rules
+    for tr in raw_trans:
+        if not isinstance(tr, dict):
+            continue
+        cond = str(tr.get("condition", "") or "").strip()
+        pf, pop, pv = _parse_workflow_condition(cond)
+        rules.append(
+            WorkflowTransitionRule(
+                state=str(tr.get("state", "") or ""),
+                action=str(tr.get("action", "") or ""),
+                next_state=str(tr.get("next_state", "") or ""),
+                allowed_role=str(tr.get("allowed", "") or ""),
+                condition=cond,
+                machine_checkable=pf is not None,
+                parsed_field=pf,
+                parsed_op=pop,
+                parsed_value=pv,
+            )
+        )
+    return rules
+
+
+def _synthesize_approval_transitions(
+    *,
+    item: dict[str, Any],
+    approved_state: str,
+    template_edges: list[tuple[str, str, str]],
+) -> list[WorkflowTransitionRule]:
+    direct = [str(r) for r in (item.get("direct") or []) if isinstance(r, str)]
+    approvers = [str(r) for r in (item.get("approvers") or []) if isinstance(r, str)]
+    roles_all = list(dict.fromkeys([*direct, *approvers]))
+    role_summary = ", ".join(roles_all[:3]) + (" (+)" if len(roles_all) > 3 else "")
+
+    base_edges = template_edges or [
+        ("Draft", "Approve", approved_state),
+        ("Draft", "Reject", "Rejected"),
+        ("Rejected", "Approve", approved_state),
+    ]
+    rules: list[WorkflowTransitionRule] = []
+    for src_s, action, dst_tpl in base_edges:
+        dst_s = approved_state if dst_tpl == "{approved}" else dst_tpl
+        rules.append(
+            WorkflowTransitionRule(
+                state=src_s,
+                action=action,
+                next_state=dst_s,
+                allowed_role=role_summary,
+                condition="",
+            )
+        )
+    for ext in item.get("extra_transitions") or []:
+        if not isinstance(ext, (list, tuple)) or len(ext) < 4:
+            continue
+        src_s, action, dst_s, roles_raw = ext[:4]
+        if not (isinstance(src_s, str) and isinstance(action, str) and isinstance(dst_s, str)):
+            continue
+        ext_roles = (
+            ", ".join(str(r) for r in roles_raw if r)
+            if isinstance(roles_raw, (list, tuple))
+            else str(roles_raw or "")
+        )
+        rules.append(
+            WorkflowTransitionRule(
+                state=src_s,
+                action=action,
+                next_state=dst_s,
+                allowed_role=ext_roles,
+                condition="",
+            )
+        )
+    return rules
 
 
 def _safe_parse(text: str, py_path: Path) -> ast.Module | None:
@@ -1101,9 +1297,7 @@ def _collect_mapper_var_dicts(fn_node: ast.AST) -> dict[str, dict[str, Any]]:
                 if isinstance(parsed, dict):
                     env[t.id] = parsed
             elif (
-                isinstance(t, ast.Subscript)
-                and isinstance(t.value, ast.Name)
-                and t.value.id in env
+                isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id in env
             ):
                 key = _literal_str(t.slice)
                 val = _ast_eval_permissive(stmt.value, env)
@@ -1143,9 +1337,7 @@ def _inspect_mapper_dict(
             continue
         meta = doctypes.get(candidate_dt)
         is_child = (
-            meta.istable
-            if meta
-            else (src_key.endswith(" Item") or candidate_dt.endswith(" Item"))
+            meta.istable if meta else (src_key.endswith(" Item") or candidate_dt.endswith(" Item"))
         )
         if not is_child and (target_dt is None or src_key == source_dt):
             target_dt = candidate_dt

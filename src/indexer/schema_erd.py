@@ -406,8 +406,25 @@ class SchemaGraph:
             prioritized = sorted(
                 ent.fields,
                 key=lambda f: (
-                    0 if f.is_pk else (1 if f.is_fk else (2 if f.is_custom else 3)),
-                    0 if f.required else 1,
+                    0
+                    if f.is_pk
+                    else (
+                        1
+                        if f.is_uk
+                        else (
+                            2
+                            if (f.is_custom and f.is_fk)
+                            else (
+                                3
+                                if f.is_custom
+                                else (
+                                    4
+                                    if (f.is_fk and f.required)
+                                    else (5 if f.required else (6 if f.is_fk else 7))
+                                )
+                            )
+                        )
+                    ),
                     f.name.lower(),
                 ),
             )
@@ -444,6 +461,58 @@ class SchemaGraph:
             return ""
         selected = self._select_capped_entities(candidates, max_entities=max_entities)
         return self._render_diagram(selected, max_fields_per_entity=max_fields_per_entity)
+
+    def render_entities_erd(
+        self,
+        entity_names: list[str],
+        *,
+        max_fields_per_entity: int = 24,
+    ) -> str:
+        """Render an attribute-level Mermaid ``erDiagram`` for an explicit entity subset."""
+        valid = [name for name in entity_names if name in self.entities]
+        return self._render_diagram(valid, max_fields_per_entity=max_fields_per_entity)
+
+    def to_master_architecture_mermaid(
+        self,
+        entity_names: list[str] | None = None,
+        *,
+        max_entities: int = 55,
+    ) -> str:
+        """Render an attribute-free high-level Mermaid ``erDiagram`` showing cross-entity links."""
+        if not self.entities:
+            return ""
+        if entity_names is not None:
+            included = {name for name in entity_names if name in self.entities}
+        else:
+            candidates = self._resolve_focus_names(None, include_1hop=False)
+            included = set(self._select_capped_entities(candidates, max_entities=max_entities))
+        if not included:
+            return ""
+
+        lines: list[str] = ["erDiagram"]
+        seen_pairs: set[tuple[str, str, str, str]] = set()
+        skip_labels = {"amended_from", "old_parent", "return_against", "represents_company"}
+        for rel in sorted(
+            self.relations,
+            key=lambda r: (r.source.lower(), r.target.lower(), r.label.lower()),
+        ):
+            if rel.source not in included or rel.target not in included:
+                continue
+            if rel.label in skip_labels:
+                continue
+            src_id = _mermaid_id(rel.source)
+            dst_id = _mermaid_id(rel.target)
+            lbl = _mermaid_comment(rel.label or rel.rel_kind)
+            key = (src_id, rel.cardinality, dst_id, lbl)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            lines.append(f'    {src_id} {rel.cardinality} {dst_id} : "{lbl}"')
+
+        if len(lines) == 1:
+            for name in sorted(included):
+                lines.append(f"    {_mermaid_id(name)} {{\n    }}")
+        return "\n".join(lines)
 
     def to_module_mermaids(
         self,
@@ -592,21 +661,26 @@ def _collect_frappe_schema(
                 continue
 
     if dep_index is not None and dep_index.doctypes:
-        local_doctypes = [
+        active_doctypes = [
             dt
             for dt in dep_index.doctypes.values()
-            if not local_apps or dt.app in local_apps
+            if not local_apps
+            or dt.app in local_apps
+            or any(fld.is_custom_field for fld in dt.fields)
         ]
-        if not local_doctypes:
-            local_doctypes = list(dep_index.doctypes.values())
+        if not active_doctypes:
+            active_doctypes = list(dep_index.doctypes.values())
 
+        active_names = {dt.name for dt in active_doctypes}
         referenced_targets: set[str] = set()
-        for dt in local_doctypes:
-            is_ext = bool(local_apps and dt.app not in local_apps)
+        for dt in active_doctypes:
+            has_custom = any(fld.is_custom_field for fld in dt.fields)
+            in_local = not local_apps or dt.app in local_apps
+            is_ext = bool(local_apps and not in_local and not has_custom)
             ent = graph.ensure_entity(
                 dt.name,
                 source_kind="doctype",
-                module=dt.module or dt.app,
+                module=dt.module or dt.app or ("Customizations" if has_custom else "Core"),
                 app=dt.app,
                 source_file=dt.json_path,
                 is_external=is_ext,
@@ -614,7 +688,10 @@ def _collect_frappe_schema(
                 is_single=dt.issingle,
                 is_submittable=dt.is_submittable,
             )
-            ent.add_field(SchemaField(name="name", field_type="string", is_pk=True))
+            pk_note = "Child Table" if dt.istable else ("Single DocType" if dt.issingle else "")
+            ent.add_field(
+                SchemaField(name="name", field_type="string", is_pk=True, comment=pk_note)
+            )
             if dt.istable:
                 ent.add_field(
                     SchemaField(
@@ -629,14 +706,36 @@ def _collect_frappe_schema(
                 if f.fieldtype in _FRAPPE_LAYOUT_FIELDTYPES:
                     continue
                 is_fk = f.fieldtype in {"Link", "Dynamic Link", "Table", "Table MultiSelect"}
-                mapped_type = _FRAPPE_FIELD_TYPES.get(f.fieldtype, f.fieldtype.lower())
-                comment = ""
                 target = ""
                 if f.fieldtype in {"Link", "Table", "Table MultiSelect"} and f.options:
                     target = f.options.strip()
-                    comment = f"{f.fieldtype} -> {target}"
+                # For extended standard DocTypes cloned via dep_index, avoid dumping
+                # dozens of unrelated standard ERP columns when custom/FK fields matter most.
+                if (
+                    not in_local
+                    and has_custom
+                    and not f.is_custom_field
+                    and not f.reqd
+                    and not f.unique
+                    and not (is_fk and target in active_names)
+                ):
+                    continue
+
+                mapped_type = _FRAPPE_FIELD_TYPES.get(f.fieldtype, f.fieldtype.lower())
+                notes: list[str] = []
+                if target:
+                    notes.append(f"{f.fieldtype} -> {target}")
                 elif f.fieldtype == "Dynamic Link" and f.options:
-                    comment = f"Dynamic Link via {f.options}"
+                    notes.append(f"Dynamic Link via {f.options}")
+                if f.fetch_from:
+                    notes.append(f"fetch_from {f.fetch_from}")
+                elif f.fieldtype == "Select" and f.options:
+                    opts = [o.strip() for o in f.options.splitlines() if o.strip()]
+                    if opts:
+                        joined = " | ".join(opts[:6])
+                        if len(opts) > 6:
+                            joined += " | ..."
+                        notes.append(joined[:52])
 
                 if f.is_custom_field:
                     ent.has_custom_fields = True
@@ -645,9 +744,10 @@ def _collect_frappe_schema(
                         name=f.fieldname,
                         field_type=mapped_type,
                         is_fk=is_fk,
+                        is_uk=f.unique,
                         required=f.reqd,
                         is_custom=f.is_custom_field,
-                        comment=comment,
+                        comment=", ".join(notes),
                         target=target,
                     )
                 )
@@ -656,7 +756,12 @@ def _collect_frappe_schema(
                     referenced_targets.add(target)
                     target_dt = dep_index.doctypes.get(target)
                     target_is_ext = (
-                        target_dt is None or (bool(local_apps) and target_dt.app not in local_apps)
+                        target_dt is None
+                        or (
+                            bool(local_apps)
+                            and target_dt.app not in local_apps
+                            and not any(tf.is_custom_field for tf in target_dt.fields)
+                        )
                     )
                     if f.fieldtype in {"Table", "Table MultiSelect"}:
                         cardinality = "||--o{"

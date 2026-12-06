@@ -1,0 +1,1727 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Astraea — Frappe Business &amp; Field Lineage Studio</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    [hidden] { display: none !important; }
+
+    /* Crisp Light Studio Theme (default, works 100% offline with zero external CDN) */
+    #app-shell {
+      --bg: #0F172A;
+      --card: #1E293B;
+      --fg: #F8FAFC;
+      --muted: #94A3B8;
+      --border: #334155;
+      --card-border: #334155;
+      --primary: #38BDF8;
+      --primary-fg: #0F172A;
+      --link: #38BDF8;
+      --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.25);
+      --shadow-hover: 0 6px 20px rgba(0, 0, 0, 0.35);
+      display: flex;
+      width: 100%;
+      height: 100vh;
+      min-height: 620px;
+      background: var(--bg);
+      color: var(--fg);
+    }
+
+    #app-shell.theme-light {
+      --bg: #F8FAFC;
+      --card: #FFFFFF;
+      --fg: #0F172A;
+      --muted: #64748B;
+      --border: #CBD5E1;
+      --card-border: #E2E8F0;
+      --primary: #0284C7;
+      --primary-fg: #FFFFFF;
+      --link: #0369A1;
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 14px rgba(15, 23, 42, 0.04);
+      --shadow-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 8px 20px rgba(15, 23, 42, 0.07);
+    }
+
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Workspace Layout */
+    .workspace {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .topbar {
+      flex-shrink: 0;
+      height: 56px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--card-border);
+      background: var(--card);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      z-index: 20;
+    }
+
+    .topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .topbar-center {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-width: 0;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      overflow: hidden;
+    }
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 8px;
+      font: inherit;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: background 120ms ease-out, color 120ms ease-out;
+    }
+    .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+    .seg-btn:hover { background: var(--card); color: var(--fg); }
+    .seg-btn.is-active { background: var(--card); color: var(--primary); font-weight: 600; }
+
+    .ghost-btn {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .ghost-btn:hover { color: var(--fg); background: var(--card); }
+
+    .flow-menu-btn {
+      border: 0;
+      background: transparent;
+      color: var(--fg);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      max-width: 360px;
+    }
+    .flow-menu-btn:hover { opacity: 0.8; }
+    .flow-subtitle { font-size: 11px; color: var(--muted); max-width: 380px; }
+
+    .dropdown-menu {
+      position: absolute;
+      top: 48px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 280px;
+      max-height: 320px;
+      overflow-y: auto;
+      padding: 6px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+      z-index: 50;
+    }
+    .dropdown-item {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      color: var(--fg);
+      padding: 8px 10px;
+      border-radius: 8px;
+      font: inherit;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .dropdown-item:hover { background: var(--bg); }
+    .dropdown-item.is-selected { font-weight: 600; color: var(--primary); background: var(--bg); }
+
+    /* Canvas */
+    .viewport {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+      cursor: grab;
+    }
+    .viewport:active { cursor: grabbing; }
+    .grid-bg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+    .svg-layer { position: absolute; top: 0; left: 0; pointer-events: none; overflow: visible; }
+    .nodes-layer { position: absolute; top: 0; left: 0; z-index: 2; }
+
+    .float-pill {
+      position: absolute;
+      z-index: 30;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font-size: 12px;
+      box-shadow: var(--shadow-card);
+    }
+    .float-pill-left { top: 12px; left: 12px; }
+    .float-pill-right { top: 12px; right: 12px; cursor: pointer; font-weight: 500; }
+    .float-pill-right:hover { border-color: var(--primary); }
+
+    .legend-bar {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+      font-size: 11px;
+      box-shadow: var(--shadow-card);
+    }
+    .legend-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 0;
+      font: inherit;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .legend-btn:hover, .legend-btn.is-active { color: var(--fg); font-weight: 600; }
+    .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+
+    /* Node Cards */
+    .flow-node {
+      position: absolute;
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+      box-shadow: var(--shadow-card);
+      cursor: grab;
+      transition: left 170ms ease-out, top 170ms ease-out, opacity 150ms ease-out, border-color 150ms ease-out, box-shadow 150ms ease-out;
+    }
+    .flow-node:hover { box-shadow: var(--shadow-hover); }
+    .flow-node.is-selected { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.16), var(--shadow-hover); }
+    .flow-node.is-dragging { transition: none !important; cursor: grabbing !important; z-index: 40; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14); }
+
+    .node-hdr { padding: 12px 12px 10px; display: flex; align-items: flex-start; gap: 10px; }
+    .node-icon {
+      width: 32px; height: 32px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      background: var(--bg);
+      color: var(--fg);
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .node-titles { min-width: 0; flex: 1 1 auto; }
+    .node-title { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
+    .node-sub { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.25; }
+    .node-grip { color: var(--muted); padding: 2px; flex-shrink: 0; }
+
+    .node-wf {
+      margin: 0 12px 8px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--card-border);
+      background: var(--bg);
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .node-footer { padding: 0 12px 11px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .chips-row { display: flex; align-items: center; gap: 5px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--card-border);
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 11px;
+      line-height: 1.3;
+    }
+    .chip.is-compact { padding: 2px 6px; font-size: 10.5px; }
+    .chip-expand { cursor: pointer; }
+    .chip-expand:hover { border-color: var(--primary); }
+
+    .expand-btn {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 4px 6px;
+      display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .expand-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+    .field-tray {
+      border-top: 1px solid var(--card-border);
+      border-radius: 0 0 12px 12px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .field-row {
+      width: 100%;
+      border: 0;
+      border-bottom: 1px solid var(--card-border);
+      background: transparent;
+      color: var(--fg);
+      padding: 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .field-row:last-child { border-bottom: 0; }
+    .field-row:hover { background: var(--card); }
+    .field-row.is-sel { background: rgba(2, 132, 199, 0.11); color: var(--primary); font-weight: 600; }
+    .field-type { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .field-tag { padding: 0 4px; border-radius: 4px; border: 1px solid var(--border); font-size: 9.5px; color: var(--muted); }
+
+    /* Wires */
+    .wire-group { transition: opacity 150ms ease-out; }
+    .wire-animated { stroke-dasharray: 6 6; animation: flowDash 1.1s linear infinite; }
+    @keyframes flowDash { to { stroke-dashoffset: -24; } }
+
+    /* Right Sidebar */
+    .sidebar {
+      width: 312px;
+      flex-shrink: 0;
+      height: 100%;
+      border-left: 1px solid var(--card-border);
+      background: var(--card);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      z-index: 30;
+    }
+    @media (max-width: 900px) { .sidebar { width: 270px; } }
+
+    .sidebar-hdr {
+      flex-shrink: 0;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--card-border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .sidebar-hdr-left { min-width: 0; flex: 1; }
+    .sidebar-title-row { display: flex; align-items: center; gap: 6px; }
+    .sidebar-title { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+    .sidebar-sub { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
+    .icon-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 4px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .icon-btn:hover { background: var(--bg); color: var(--fg); }
+
+    .sidebar-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .sidebar-body::-webkit-scrollbar { width: 5px; }
+    .sidebar-body::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+
+    .sec-hdr { display: flex; align-items: center; justify-content: space-between; }
+    .sec-title { margin: 0; font-size: 12px; font-weight: 600; }
+    .divider { border-top: 1px solid var(--card-border); }
+
+    .search-wrap { position: relative; display: flex; align-items: center; }
+    .search-icon { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
+    .search-input {
+      width: 100%;
+      padding: 7px 30px 7px 30px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--primary); }
+    .search-kbd {
+      position: absolute; right: 8px;
+      padding: 1px 5px; border-radius: 4px;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+      color: var(--muted);
+      font-size: 10px;
+      pointer-events: none;
+    }
+
+    .info-card {
+      padding: 11px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+      background: var(--bg);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .wf-card, .dir-card, .insp-btn {
+      width: 100%;
+      text-align: left;
+      padding: 11px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+      color: var(--fg);
+      font: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 120ms ease-out, background 120ms ease-out;
+    }
+    .wf-card:hover, .dir-card:hover, .insp-btn:hover { border-color: var(--primary); background: var(--bg); }
+    .wf-card.is-active { border-color: var(--primary); background: var(--bg); }
+
+    .prog-track { display: flex; align-items: center; gap: 4px; height: 6px; width: 100%; }
+    .prog-seg { height: 100%; border-radius: 999px; }
+
+    .pill-row { display: flex; flex-wrap: wrap; gap: 6px; font-size: 10.5px; }
+    .mini-pill {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid transparent;
+    }
+
+    .insp-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--card-border);
+      background: var(--bg);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .primary-btn {
+      width: 100%;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 12px;
+      background: var(--primary);
+      color: var(--primary-fg);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .primary-btn:hover { opacity: 0.92; }
+
+    .link-btn {
+      border: 0; background: transparent; color: var(--muted);
+      text-decoration: underline; cursor: pointer; font: inherit; font-size: 11px; padding: 0;
+    }
+    .link-btn:hover { color: var(--fg); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.001ms !important;
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="app-shell" class="theme-light">
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="seg-group">
+            <button type="button" id="btn-zoom-out" class="seg-btn" title="Zoom out" aria-label="Zoom out">&minus;</button>
+            <button type="button" id="btn-zoom-fit" class="seg-btn mono" title="Fit all flows (0)" aria-label="Fit graph"><span id="zoom-readout">Fit</span></button>
+            <button type="button" id="btn-zoom-in" class="seg-btn" title="Zoom in" aria-label="Zoom in">+</button>
+          </div>
+          <button type="button" id="btn-reset-layout" class="ghost-btn" hidden>Reset Positions</button>
+        </div>
+
+        <div class="topbar-center">
+          <button type="button" id="btn-flow-menu" class="flow-menu-btn" aria-haspopup="listbox" aria-expanded="false">
+            <span id="flow-title-text" class="truncate">Business Flow Studio</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 6.5L8 10L11.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="flow-subtitle-text" class="flow-subtitle truncate">Frappe DocTypes, Hooks &amp; Field Lineage</div>
+          <div id="flow-dropdown" class="dropdown-menu" hidden role="listbox"></div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="seg-group">
+            <button type="button" id="btn-toggle-fields" class="seg-btn" title="Expand or collapse all field ports (E)" aria-pressed="false">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <ellipse cx="8" cy="4" rx="5" ry="2" stroke="currentColor" stroke-width="1.4"/>
+                <path d="M3 4V8C3 9.1 5.24 10 8 10C10.76 10 13 9.1 13 8V4" stroke="currentColor" stroke-width="1.4"/>
+                <path d="M3 8V12C3 13.1 5.24 14 8 14C10.76 14 13 13.1 13 12V8" stroke="currentColor" stroke-width="1.4"/>
+              </svg>
+              <span>Fields</span>
+            </button>
+            <button type="button" id="btn-toggle-pulse" class="seg-btn" title="Animate data flow" aria-label="Animate flow" aria-pressed="false">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M5 3.5L12.5 8L5 12.5V3.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button type="button" id="btn-toggle-sidebar" class="seg-btn is-active" title="Toggle Overview sidebar" aria-label="Toggle sidebar" aria-pressed="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.4"/>
+                <path d="M8 7.2V11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                <circle cx="8" cy="5.2" r="0.8" fill="currentColor"/>
+              </svg>
+            </button>
+            <button type="button" id="btn-toggle-theme" class="seg-btn" title="Toggle Light / Dark theme" aria-label="Toggle theme">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/>
+                <path d="M8 2.2V3.5M8 12.5V13.8M2.2 8H3.5M12.5 8H13.8M3.9 3.9L4.8 4.8M11.2 11.2L12.1 12.1M12.1 3.9L11.2 4.8M4.8 11.2L3.9 12.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div id="canvas-viewport" class="viewport">
+        <svg id="grid-bg-svg" class="grid-bg" aria-hidden="true">
+          <defs>
+            <pattern id="plus-grid-pattern" width="24" height="24" patternUnits="userSpaceOnUse">
+              <path d="M 12 9.5 V 14.5 M 9.5 12 H 14.5" stroke="var(--border)" stroke-width="1" stroke-opacity="0.6" stroke-linecap="round"/>
+            </pattern>
+          </defs>
+          <rect width="100%" height="100%" fill="url(#plus-grid-pattern)" />
+        </svg>
+
+        <div id="active-filter-pill" class="float-pill float-pill-left" hidden>
+          <span id="active-filter-dot" class="dot"></span>
+          <span id="active-filter-label"></span>
+          <button type="button" id="btn-clear-selection" class="link-btn">Clear (Esc)</button>
+        </div>
+
+        <button type="button" id="btn-reopen-sidebar" class="float-pill float-pill-right" hidden>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10 3V13" stroke="currentColor" stroke-width="1.4"/>
+          </svg>
+          <span>Overview</span>
+        </button>
+
+        <div class="legend-bar">
+          <button type="button" data-layer="Python" class="legend-btn"><span class="dot" style="background:#0891B2;"></span><span>Python</span></button>
+          <button type="button" data-layer="JS" class="legend-btn"><span class="dot" style="background:#D97706;"></span><span>Client JS</span></button>
+          <button type="button" data-layer="JSON" class="legend-btn"><span class="dot" style="background:#16A34A;"></span><span>JSON fetch_from</span></button>
+          <button type="button" data-layer="Gate" class="legend-btn"><span class="dot" style="background:#E11D48;"></span><span>Gates / Cron</span></button>
+        </div>
+
+        <div id="canvas-world" class="stage">
+          <svg id="wire-svg" width="2400" height="1600" class="svg-layer" style="z-index:1;"></svg>
+          <div id="nodes-root" class="nodes-layer"></div>
+          <svg id="overlay-svg" width="2400" height="1600" class="svg-layer" style="z-index:3;"></svg>
+        </div>
+      </div>
+    </main>
+
+    <aside id="right-sidebar" class="sidebar" aria-label="Flow Overview and Field Inspector">
+      <div class="sidebar-hdr">
+        <div class="sidebar-hdr-left">
+          <div class="sidebar-title-row">
+            <button type="button" id="btn-sidebar-back" class="icon-btn" hidden title="Back to Overview" aria-label="Back to Overview">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <h2 id="sidebar-title" class="sidebar-title truncate">Flow Overview</h2>
+          </div>
+          <p id="sidebar-subtitle" class="sidebar-sub truncate">Frappe Field Lineage &amp; Hook Coverage</p>
+        </div>
+        <button type="button" id="btn-close-sidebar" class="icon-btn" title="Close sidebar" aria-label="Close sidebar">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="sidebar-overview" class="sidebar-body">
+        <div class="sec-hdr">
+          <h3 class="sec-title">Insight Metrics</h3>
+          <button type="button" id="btn-reset-filters" class="icon-btn" title="Reset filters" aria-label="Reset filters">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="search-wrap">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true" class="search-icon">
+            <circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10.5 10.5L13.8 13.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <input id="sidebar-search" class="search-input" type="search" placeholder="Search DocType, field, hook..." aria-label="Search DocTypes, fields, or hooks" />
+          <span class="search-kbd mono">/</span>
+        </div>
+
+        <div id="coverage-card" class="info-card">
+          <div>
+            <div style="font-weight:600; font-size:12px;">Field Lineage Coverage</div>
+            <div id="coverage-summary-text" style="font-size:11px; color:var(--muted); margin-top:2px;"></div>
+          </div>
+          <button type="button" id="btn-dismiss-coverage" class="icon-btn" aria-label="Dismiss coverage card">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div id="workflow-cards-list" style="display:flex; flex-direction:column; gap:10px;"></div>
+        <div class="divider"></div>
+
+        <div class="sec-hdr">
+          <h3 class="sec-title">DocType Nodes</h3>
+          <span id="directory-count" class="mono" style="font-size:11px; color:var(--muted);">0</span>
+        </div>
+        <div id="doctype-directory" style="display:flex; flex-direction:column; gap:8px;"></div>
+      </div>
+
+      <div id="sidebar-inspector" class="sidebar-body" hidden></div>
+    </aside>
+  </div>
+
+  <script id="astraea-flow-data" type="application/json">__ASTRAEA_FLOW_DATA__</script>
+  <script>
+    const FLOW_DATA = JSON.parse(document.getElementById("astraea-flow-data").textContent || "{}");
+
+    try {
+      if (window.self !== window.top) {
+        const shell = document.getElementById("app-shell");
+        if (shell) shell.style.height = "700px";
+      }
+    } catch (_e) {}
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    const LAYER_STYLE = {
+      Python: { stroke: "#0891B2", softBg: "rgba(8, 145, 178, 0.10)", softBorder: "rgba(8, 145, 178, 0.34)", text: "#0891B2", label: "Python Hook / Mixin" },
+      JS:     { stroke: "#D97706", softBg: "rgba(217, 119, 6, 0.10)", softBorder: "rgba(217, 119, 6, 0.34)", text: "#D97706", label: "Client JS" },
+      JSON:   { stroke: "#16A34A", softBg: "rgba(22, 163, 74, 0.10)", softBorder: "rgba(22, 163, 74, 0.34)", text: "#16A34A", label: "JSON fetch_from" },
+      Gate:   { stroke: "#E11D48", softBg: "rgba(225, 29, 72, 0.09)", softBorder: "rgba(225, 29, 72, 0.34)", text: "#E11D48", label: "Gates / Cron" }
+    };
+
+    const NODE_ICONS = {
+      order:    `<path d="M4 2.5H12L13 5.5V13.5H3V5.5L4 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M3 5.5H13M6 8.5H10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>`,
+      spec:     `<rect x="3" y="2.5" width="10" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 6H10.5M5.5 8.5H10.5M5.5 11H8.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>`,
+      bom:      `<path d="M8 2.5L13.5 5.5L8 8.5L2.5 5.5L8 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M2.5 8.5L8 11.5L13.5 8.5M2.5 11L8 14L13.5 11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>`,
+      wo:       `<circle cx="8" cy="8" r="2.3" stroke="currentColor" stroke-width="1.4"/><path d="M8 2.5V4M8 12V13.5M2.5 8H4M12 8H13.5M4.1 4.1L5.2 5.2M10.8 10.8L11.9 11.9M11.9 4.1L10.8 5.2M5.2 10.8L4.1 11.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>`,
+      project:  `<rect x="2.5" y="3" width="11" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.5H13.5M6.5 6.5V13" stroke="currentColor" stroke-width="1.3"/>`,
+      stock:    `<path d="M8 2.5L13 5.2V10.8L8 13.5L3 10.8V5.2L8 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M3 5.2L8 8L13 5.2M8 8V13.5" stroke="currentColor" stroke-width="1.3"/>`,
+      twin:     `<path d="M8 2.5L13 4.5V8.3C13 11.2 10.9 13.1 8 14C5.1 13.1 3 11.2 3 8.3V4.5L8 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M5.7 8.2L7.3 9.8L10.5 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>`,
+      qa:       `<circle cx="8" cy="8" r="5.3" stroke="currentColor" stroke-width="1.4"/><path d="M5.6 8.2L7.2 9.8L10.6 6.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>`,
+      licence:  `<path d="M4.5 2.5H9.5L12.5 5.5V13.5H4.5V2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9.5 2.5V5.5H12.5M6.5 9L7.7 10.2L10.2 7.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>`,
+      dispatch: `<path d="M2.5 8L13.5 3L10.5 13.5L7.6 9.4L2.5 8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>`,
+      invoice:  `<path d="M4 2.5H12V13.5L10 12.2L8 13.5L6 12.2L4 13.5V2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M6.2 6H9.8M6.2 8.8H9.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>`,
+      cron:     `<circle cx="8" cy="8.5" r="5" stroke="currentColor" stroke-width="1.4"/><path d="M8 5.8V8.5L10 9.8M6 2.5H10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>`,
+      wage:     `<rect x="2.5" y="4" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="1.8" stroke="currentColor" stroke-width="1.3"/>`,
+      user:     `<circle cx="8" cy="5.5" r="2.3" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 13.2C3.8 10.9 5.6 9.5 8 9.5C10.4 9.5 12.2 10.9 12.5 13.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>`
+    };
+
+    const INITIAL_NODES = Array.isArray(FLOW_DATA.nodes) ? FLOW_DATA.nodes : [];
+    const FIELD_EDGES = Array.isArray(FLOW_DATA.edges) ? FLOW_DATA.edges : [];
+    const WORKFLOW_SUMMARIES = Array.isArray(FLOW_DATA.workflows) ? FLOW_DATA.workflows : [];
+    const PRESET_LIST = Array.isArray(FLOW_DATA.presets) && FLOW_DATA.presets.length
+      ? FLOW_DATA.presets
+      : [{ id: "ALL", title: FLOW_DATA.title || "Business Flow Studio", subtitle: FLOW_DATA.subtitle || "Frappe DocTypes, Hooks & Field Lineage", count: INITIAL_NODES.length }];
+    const PRESET_MAP = new Map(PRESET_LIST.map((p) => [p.id, p]));
+
+    const nodes = INITIAL_NODES.map((n) => ({ ...n }));
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    const NODE_W = 248;
+
+    let activePreset = "ALL";
+    let activeLayer = "ALL";
+    let searchQuery = "";
+    let expandAllFields = false;
+    let animatePulse = false;
+    let sidebarOpen = true;
+    const expandedNodes = new Set();
+    let selection = null;
+    const cam = { x: 24, y: 24, scale: 0.72 };
+
+    const viewport = document.getElementById("canvas-viewport");
+    const world = document.getElementById("canvas-world");
+    const wireSvg = document.getElementById("wire-svg");
+    const overlaySvg = document.getElementById("overlay-svg");
+    const nodesRoot = document.getElementById("nodes-root");
+    const gridPattern = document.getElementById("plus-grid-pattern");
+    const zoomReadout = document.getElementById("zoom-readout");
+    const sidebarEl = document.getElementById("right-sidebar");
+    const sidebarOverview = document.getElementById("sidebar-overview");
+    const sidebarInspector = document.getElementById("sidebar-inspector");
+    const sidebarTitle = document.getElementById("sidebar-title");
+    const sidebarSubtitle = document.getElementById("sidebar-subtitle");
+    const btnSidebarBack = document.getElementById("btn-sidebar-back");
+    const btnReopenSidebar = document.getElementById("btn-reopen-sidebar");
+    const cardElMap = new Map();
+    const fieldRowMap = new Map();
+
+    function svgEl(tag, attrs = {}) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      return el;
+    }
+
+    function applyCamera() {
+      world.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.scale})`;
+      zoomReadout.textContent = `${Math.round(cam.scale * 100)}%`;
+      if (gridPattern) {
+        const gSize = 24 * cam.scale;
+        gridPattern.setAttribute("patternTransform", `translate(${cam.x % gSize} ${cam.y % gSize}) scale(${cam.scale})`);
+      }
+    }
+
+    function getFilteredEdges() {
+      return FIELD_EDGES.filter((e) => {
+        if (activeLayer !== "ALL" && e.layer !== activeLayer) return false;
+        if (activePreset !== "ALL" && !(e.groups || []).includes(activePreset)) return false;
+        if (searchQuery) {
+          const hay = `${e.src} ${e.sf} ${e.dst} ${e.tf} ${e.hook} ${e.mech} ${e.bundleLabel}`.toLowerCase();
+          if (!hay.includes(searchQuery)) return false;
+        }
+        return true;
+      });
+    }
+
+    function traceFieldChain(startKey, pool) {
+      const hitEdges = new Set();
+      const hitFields = new Set([startKey]);
+      const hitNodes = new Set([startKey.split("::")[0]]);
+      const bfs = (dir) => {
+        const q = [startKey];
+        const seen = new Set([startKey]);
+        while (q.length) {
+          const cur = q.shift();
+          const [dt, fn] = cur.split("::");
+          for (const e of pool) {
+            if (dir === "down" && e.src === dt && e.sf === fn) {
+              hitEdges.add(e.id);
+              const nxt = `${e.dst}::${e.tf}`;
+              hitFields.add(nxt); hitNodes.add(e.dst);
+              if (!seen.has(nxt)) { seen.add(nxt); q.push(nxt); }
+            } else if (dir === "up" && e.dst === dt && e.tf === fn) {
+              hitEdges.add(e.id);
+              const prev = `${e.src}::${e.sf}`;
+              hitFields.add(prev); hitNodes.add(e.src);
+              if (!seen.has(prev)) { seen.add(prev); q.push(prev); }
+            }
+          }
+        }
+      };
+      bfs("down");
+      bfs("up");
+      return { hitEdges, hitFields, hitNodes };
+    }
+
+    function computeFocus(edgesPool) {
+      if (!selection && activePreset === "ALL" && activeLayer === "ALL" && !searchQuery) {
+        return { active: false, hitNodes: new Set(nodes.map((n) => n.id)), hitEdges: new Set(edgesPool.map((e) => e.id)), hitFields: new Set() };
+      }
+      if (selection?.type === "field") return { active: true, ...traceFieldChain(selection.id, edgesPool) };
+      if (selection?.type === "edge") {
+        const ed = FIELD_EDGES.find((x) => x.id === selection.id);
+        if (ed) return { active: true, hitNodes: new Set([ed.src, ed.dst]), hitEdges: new Set([ed.id]), hitFields: new Set([`${ed.src}::${ed.sf}`, `${ed.dst}::${ed.tf}`]) };
+      }
+      if (selection?.type === "bundle" && selection.bundleEdges?.length) {
+        const hitNodes = new Set(), hitEdges = new Set(), hitFields = new Set();
+        selection.bundleEdges.forEach((e) => {
+          hitNodes.add(e.src); hitNodes.add(e.dst); hitEdges.add(e.id);
+          hitFields.add(`${e.src}::${e.sf}`); hitFields.add(`${e.dst}::${e.tf}`);
+        });
+        return { active: true, hitNodes, hitEdges, hitFields };
+      }
+      if (selection?.type === "node") {
+        const hitNodes = new Set([selection.id]), hitEdges = new Set(), hitFields = new Set();
+        edgesPool.forEach((e) => {
+          if (e.src === selection.id || e.dst === selection.id) {
+            hitEdges.add(e.id); hitNodes.add(e.src); hitNodes.add(e.dst);
+            hitFields.add(`${e.src}::${e.sf}`); hitFields.add(`${e.dst}::${e.tf}`);
+          }
+        });
+        return { active: true, hitNodes, hitEdges, hitFields };
+      }
+      const hitNodes = new Set(), hitEdges = new Set(edgesPool.map((e) => e.id)), hitFields = new Set();
+      edgesPool.forEach((e) => {
+        hitNodes.add(e.src); hitNodes.add(e.dst);
+        hitFields.add(`${e.src}::${e.sf}`); hitFields.add(`${e.dst}::${e.tf}`);
+      });
+      if (activePreset !== "ALL") {
+        nodes.forEach((n) => { if ((n.groups || []).includes(activePreset)) hitNodes.add(n.id); });
+      }
+      if (searchQuery) {
+        nodes.forEach((n) => {
+          if (`${n.id} ${n.subtitle} ${(n.hooks || []).join(" ")}`.toLowerCase().includes(searchQuery)) hitNodes.add(n.id);
+          (n.fields || []).forEach((f) => {
+            if (`${f.name} ${f.type} ${f.note}`.toLowerCase().includes(searchQuery)) {
+              hitNodes.add(n.id); hitFields.add(`${n.id}::${f.name}`);
+            }
+          });
+        });
+      }
+      return { active: true, hitNodes, hitEdges, hitFields };
+    }
+
+    function fitToNodes(targetIds = null) {
+      const rect = viewport.getBoundingClientRect();
+      const vw = rect.width || 960, vh = rect.height || 660;
+      const list = targetIds && targetIds.size ? nodes.filter((n) => targetIds.has(n.id)) : nodes;
+      if (!list.length) return;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      list.forEach((n) => {
+        const card = cardElMap.get(n.id);
+        const h = (card && card.offsetHeight > 0) ? card.offsetHeight : 104;
+        minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
+        maxX = Math.max(maxX, n.x + NODE_W); maxY = Math.max(maxY, n.y + h);
+      });
+      const pad = 64;
+      const scale = Math.min(1.02, Math.max(0.28, Math.min(vw / Math.max(320, maxX - minX + pad * 2), vh / Math.max(260, maxY - minY + pad * 2))));
+      cam.scale = Number(scale.toFixed(3));
+      cam.x = Math.round((vw - (maxX - minX) * cam.scale) / 2 - minX * cam.scale);
+      cam.y = Math.round((vh - (maxY - minY) * cam.scale) / 2 - minY * cam.scale);
+      applyCamera();
+    }
+
+    function zoomCenter(factor) {
+      const rect = viewport.getBoundingClientRect();
+      const cx = (rect.width || 960) / 2, cy = (rect.height || 660) / 2;
+      const prev = cam.scale;
+      const next = Math.min(1.6, Math.max(0.24, prev * factor));
+      cam.x = cx - ((cx - cam.x) / prev) * next;
+      cam.y = cy - ((cy - cam.y) / prev) * next;
+      cam.scale = next;
+      applyCamera();
+    }
+
+    function roundedOrthoPath(pts, radius = 12) {
+      if (pts.length < 2) return "";
+      const clean = [pts[0]];
+      for (let i = 1; i < pts.length; i++) {
+        if (Math.hypot(pts[i].x - clean[clean.length - 1].x, pts[i].y - clean[clean.length - 1].y) > 1) clean.push(pts[i]);
+      }
+      if (clean.length === 2) return `M ${clean[0].x} ${clean[0].y} L ${clean[1].x} ${clean[1].y}`;
+      let d = `M ${clean[0].x} ${clean[0].y}`;
+      for (let i = 1; i < clean.length - 1; i++) {
+        const p0 = clean[i - 1], p1 = clean[i], p2 = clean[i + 1];
+        const v1x = p0.x - p1.x, v1y = p0.y - p1.y, v2x = p2.x - p1.x, v2y = p2.y - p1.y;
+        const len1 = Math.hypot(v1x, v1y), len2 = Math.hypot(v2x, v2y);
+        const r = Math.min(radius, len1 / 2, len2 / 2);
+        d += ` L ${(p1.x + (v1x / len1) * r).toFixed(1)} ${(p1.y + (v1y / len1) * r).toFixed(1)} Q ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} ${(p1.x + (v2x / len2) * r).toFixed(1)} ${(p1.y + (v2y / len2) * r).toFixed(1)}`;
+      }
+      const last = clean[clean.length - 1];
+      return d + ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+    }
+
+    function segHitsRect(p1, p2, r, pad = 10) {
+      const rx1 = r.x - pad, ry1 = r.y - pad, rx2 = r.x + r.w + pad, ry2 = r.y + r.h + pad;
+      if (Math.abs(p1.x - p2.x) < 0.5) {
+        if (p1.x <= rx1 || p1.x >= rx2) return false;
+        return Math.max(p1.y, p2.y) > ry1 && Math.min(p1.y, p2.y) < ry2;
+      }
+      if (Math.abs(p1.y - p2.y) < 0.5) {
+        if (p1.y <= ry1 || p1.y >= ry2) return false;
+        return Math.max(p1.x, p2.x) > rx1 && Math.min(p1.x, p2.x) < rx2;
+      }
+      return false;
+    }
+
+    function scoreCandidate(pts, obstacles) {
+      let hits = 0, len = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        len += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+        for (const ob of obstacles) if (segHitsRect(a, b, ob, 10)) hits++;
+      }
+      return hits * 12000 + len + Math.max(0, pts.length - 2) * 38;
+    }
+
+    function routeOrthogonalEdge(srcRect, dstRect, isRev, pIdx, fieldSrcY, fieldDstY, obstacles, minAllX) {
+      const sCx = srcRect.x + srcRect.w / 2, sCy = fieldSrcY ?? (srcRect.y + srcRect.h / 2);
+      const dCx = dstRect.x + dstRect.w / 2, dCy = fieldDstY ?? (dstRect.y + dstRect.h / 2);
+      const dx = dCx - sCx, dy = dCy - sCy;
+
+      if (fieldSrcY !== null || fieldDstY !== null) {
+        const right = dx >= 0;
+        const x1 = right ? srcRect.x + srcRect.w : srcRect.x;
+        const x2 = right ? dstRect.x : dstRect.x + dstRect.w;
+        const mx = Math.abs(x2 - x1) < 40
+          ? (right ? Math.max(srcRect.x + srcRect.w, dstRect.x + dstRect.w) + 36 + pIdx * 10 : Math.min(srcRect.x, dstRect.x) - 36 - pIdx * 10)
+          : (x1 + x2) / 2 + pIdx * 10;
+        const pts = [{ x: x1, y: sCy }, { x: mx, y: sCy }, { x: mx, y: dCy }, { x: x2, y: dCy }];
+        return { pts, start: pts[0], end: pts[3] };
+      }
+
+      const cands = [];
+      const off = (isRev ? 18 : 0) + pIdx * 14;
+      const right = dx >= 0, down = dy >= 0;
+
+      if (Math.abs(dy) < 75) {
+        const y1 = srcRect.y + srcRect.h / 2 + (isRev ? 20 : pIdx * 16 - 6);
+        const y2 = dstRect.y + dstRect.h / 2 + (isRev ? 20 : pIdx * 16 - 6);
+        const x1 = right ? srcRect.x + srcRect.w : srcRect.x;
+        const x2 = right ? dstRect.x : dstRect.x + dstRect.w;
+        const mx = (x1 + x2) / 2;
+        cands.push(Math.abs(y1 - y2) < 3 ? [{ x: x1, y: y1 }, { x: x2, y: y2 }] : [{ x: x1, y: y1 }, { x: mx, y: y1 }, { x: mx, y: y2 }, { x: x2, y: y2 }]);
+      }
+      if (Math.abs(dx) < 85 && !isRev) {
+        const x1 = sCx + pIdx * 18;
+        cands.push([{ x: x1, y: down ? srcRect.y + srcRect.h : srcRect.y }, { x: x1, y: down ? dstRect.y : dstRect.y + dstRect.h }]);
+      }
+      if (Math.abs(dx) >= 40 && Math.abs(dy) >= 40) {
+        const x1 = right ? srcRect.x + srcRect.w : srcRect.x;
+        const y1 = srcRect.y + srcRect.h / 2 + (isRev ? 16 : pIdx * 12);
+        const x2 = dCx + (isRev ? -18 : pIdx * 14);
+        const y2 = down ? dstRect.y : dstRect.y + dstRect.h;
+        cands.push([{ x: x1, y: y1 }, { x: x2, y: y1 }, { x: x2, y: y2 }]);
+
+        const vx1 = sCx + (isRev ? 18 : pIdx * 14);
+        const vy1 = down ? srcRect.y + srcRect.h : srcRect.y;
+        const vx2 = right ? dstRect.x : dstRect.x + dstRect.w;
+        const vy2 = dstRect.y + dstRect.h / 2 + (isRev ? 16 : pIdx * 12);
+        cands.push([{ x: vx1, y: vy1 }, { x: vx1, y: vy2 }, { x: vx2, y: vy2 }]);
+
+        const gx = (x1 + vx2) / 2 + (isRev ? 16 : pIdx * 12);
+        cands.push([{ x: x1, y: y1 }, { x: gx, y: y1 }, { x: gx, y: vy2 }, { x: vx2, y: vy2 }]);
+      }
+
+      const leftG = Math.min(srcRect.x, dstRect.x) - 48 - off;
+      const rightG = Math.max(srcRect.x + srcRect.w, dstRect.x + dstRect.w) + 48 + off;
+      const outerL = minAllX - 44 - pIdx * 10;
+      const syM = srcRect.y + srcRect.h / 2 + (isRev ? 14 : 0);
+      const dyM = dstRect.y + dstRect.h / 2 + (isRev ? 14 : 0);
+      cands.push([{ x: srcRect.x, y: syM }, { x: leftG, y: syM }, { x: leftG, y: dyM }, { x: dstRect.x, y: dyM }]);
+      cands.push([{ x: srcRect.x + srcRect.w, y: syM }, { x: rightG, y: syM }, { x: rightG, y: dyM }, { x: dstRect.x + dstRect.w, y: dyM }]);
+      cands.push([{ x: srcRect.x, y: syM }, { x: outerL, y: syM }, { x: outerL, y: dyM }, { x: dstRect.x, y: dyM }]);
+
+      let best = cands[0], bestSc = Infinity;
+      for (const c of cands) {
+        const sc = scoreCandidate(c, obstacles);
+        if (sc < bestSc) { bestSc = sc; best = c; }
+      }
+      return { pts: best, start: best[0], end: best[best.length - 1] };
+    }
+
+    function placePillCleanly(pts, pillW, pillH, allRects, placedPills) {
+      const segs = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+        if (len >= 28) segs.push({ a: pts[i], b: pts[i + 1], len });
+      }
+      segs.sort((x, y) => y.len - x.len);
+      const hits = (cx, cy) => {
+        const x1 = cx - pillW / 2 - 4, x2 = cx + pillW / 2 + 4, y1 = cy - pillH / 2 - 4, y2 = cy + pillH / 2 + 4;
+        for (const r of allRects) if (x1 < r.x + r.w && x2 > r.x && y1 < r.y + r.h && y2 > r.y) return true;
+        for (const p of placedPills) if (x1 < p.x + p.w / 2 + 4 && x2 > p.x - p.w / 2 - 4 && y1 < p.y + p.h / 2 + 4 && y2 > p.y - p.h / 2 - 4) return true;
+        return false;
+      };
+      for (const s of segs) {
+        for (const t of [0.5, 0.36, 0.64, 0.24, 0.76]) {
+          const cx = s.a.x + (s.b.x - s.a.x) * t, cy = s.a.y + (s.b.y - s.a.y) * t;
+          if (!hits(cx, cy)) return { x: cx, y: cy };
+        }
+      }
+      const b = segs[0] || { a: pts[0], b: pts[pts.length - 1] };
+      const mx = (b.a.x + b.b.x) / 2, my = (b.a.y + b.b.y) / 2;
+      for (let k = 1; k <= 6; k++) {
+        for (const [dx, dy] of [[0, 26 * k], [0, -26 * k], [34 * k, 0], [-34 * k, 0]]) {
+          if (!hits(mx + dx, my + dy)) return { x: mx + dx, y: my + dy };
+        }
+      }
+      return { x: mx, y: my };
+    }
+
+    function resolveOverlaps(anchorId = null, preferDown = false) {
+      const GAP_X = 32, GAP_Y = 26;
+      const heights = new Map();
+      nodes.forEach((n) => {
+        const el = cardElMap.get(n.id);
+        heights.set(n.id, (el && el.offsetHeight > 0) ? el.offsetHeight : 104);
+      });
+      let anyMoved = false;
+      for (let pass = 0; pass < 16; pass++) {
+        let moved = false;
+        for (let i = 0; i < nodes.length; i++) {
+          for (let j = i + 1; j < nodes.length; j++) {
+            const a = nodes[i], b = nodes[j];
+            const hA = heights.get(a.id) || 104, hB = heights.get(b.id) || 104;
+            const dx = (b.x + NODE_W / 2) - (a.x + NODE_W / 2);
+            const dy = (b.y + hB / 2) - (a.y + hA / 2);
+            const penX = (NODE_W + GAP_X) - Math.abs(dx);
+            const penY = ((hA + hB) / 2 + GAP_Y) - Math.abs(dy);
+            if (penX > 0.5 && penY > 0.5) {
+              moved = true; anyMoved = true;
+              const aPin = a.id === anchorId, bPin = b.id === anchorId;
+              if (preferDown || penY <= penX) {
+                const dir = dy === 0 ? 1 : Math.sign(dy), push = Math.ceil(penY);
+                if (aPin) b.y += dir * push;
+                else if (bPin) a.y -= dir * push;
+                else if (preferDown) { if (a.y <= b.y) b.y += push; else a.y += push; }
+                else { a.y -= dir * Math.ceil(push / 2); b.y += dir * Math.ceil(push / 2); }
+              } else {
+                const dir = dx === 0 ? 1 : Math.sign(dx), push = Math.ceil(penX);
+                if (aPin) b.x += dir * push;
+                else if (bPin) a.x -= dir * push;
+                else { a.x -= dir * Math.ceil(push / 2); b.x += dir * Math.ceil(push / 2); }
+              }
+            }
+          }
+        }
+        if (!moved) break;
+      }
+      if (anyMoved) {
+        nodes.forEach((n) => {
+          const el = cardElMap.get(n.id);
+          if (el) { el.style.left = `${Math.round(n.x)}px`; el.style.top = `${Math.round(n.y)}px`; }
+        });
+      }
+      return anyMoved;
+    }
+
+    function metricChipsHtml(node, edgesPool, compact = false) {
+      const inC = edgesPool.filter((e) => e.dst === node.id).length;
+      const outC = edgesPool.filter((e) => e.src === node.id).length;
+      const jsC = (node.fields || []).filter((f) => (f.tags || []).includes("JS!") || (f.tags || []).includes("DP")).length;
+      const hasGuards = (node.guards || []).length > 0;
+      const cls = compact ? "chip is-compact mono" : "chip mono";
+      const c3 = hasGuards
+        ? `background:${LAYER_STYLE.Gate.softBg}; border-color:${LAYER_STYLE.Gate.softBorder}; color:${LAYER_STYLE.Gate.text};`
+        : `background:${LAYER_STYLE.JSON.softBg}; border-color:${LAYER_STYLE.JSON.softBorder}; color:${LAYER_STYLE.JSON.text};`;
+      const c4 = jsC > 0
+        ? `background:${LAYER_STYLE.JS.softBg}; border-color:${LAYER_STYLE.JS.softBorder}; color:${LAYER_STYLE.JS.text};`
+        : `background:${LAYER_STYLE.Python.softBg}; border-color:${LAYER_STYLE.Python.softBorder}; color:${LAYER_STYLE.Python.text};`;
+      return `
+        <div class="chips-row">
+          <span data-expand-node="${esc(node.id)}" title="Click to expand Frappe fields" class="${cls} chip-expand">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:var(--muted);">
+              <path d="M8 2.5L13 5.2V10.8L8 13.5L3 10.8V5.2L8 2.5Z" stroke="currentColor" stroke-width="1.4"/>
+            </svg>${(node.fields || []).length}
+          </span>
+          <span title="hooks.py bindings" class="${cls}">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:var(--muted);">
+              <circle cx="4.5" cy="4.5" r="2" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="11.5" r="2" stroke="currentColor" stroke-width="1.4"/><path d="M6.2 5.5L9.8 10.5" stroke="currentColor" stroke-width="1.4"/>
+            </svg>${(node.hooks || []).length}
+          </span>
+          <span title="${hasGuards ? "Validation guards" : "Incoming carries"}" class="${cls}" style="${c3} font-weight:600;">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              ${hasGuards
+                ? `<circle cx="8" cy="8" r="5.3" stroke="currentColor" stroke-width="1.5"/><path d="M8 5V8.5M8 10.8V11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>`
+                : `<circle cx="8" cy="8" r="5.3" stroke="currentColor" stroke-width="1.5"/><path d="M5.6 8.2L7.2 9.8L10.5 6.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>`}
+            </svg>${hasGuards ? node.guards.length : inC}
+          </span>
+          <span title="Outgoing field carries" class="${cls}" style="${c4} font-weight:600;">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M9 2.5L4.5 8.8H8L7 13.5L11.5 7.2H8L9 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+            </svg>${outC}
+          </span>
+        </div>`;
+    }
+
+    function toggleNodeExpanded(nodeId) {
+      if (expandAllFields) {
+        nodes.forEach((n) => expandedNodes.add(n.id));
+        expandAllFields = false;
+        expandedNodes.delete(nodeId);
+      } else if (expandedNodes.has(nodeId)) {
+        expandedNodes.delete(nodeId);
+      } else {
+        expandedNodes.add(nodeId);
+      }
+      syncToolbar();
+      renderAll(nodeId, true);
+    }
+
+    function renderCanvas(overlapAnchor = null, preferDown = false) {
+      const edgesPool = getFilteredEdges();
+      const focus = computeFocus(edgesPool);
+      nodesRoot.innerHTML = "";
+      cardElMap.clear();
+      fieldRowMap.clear();
+
+      for (const node of nodes) {
+        const isDim = focus.active && !focus.hitNodes.has(node.id);
+        const isSel = selection?.type === "node" && selection.id === node.id;
+        const isExp = expandAllFields || expandedNodes.has(node.id);
+
+        const card = document.createElement("article");
+        card.className = `flow-node${isSel ? " is-selected" : ""}`;
+        card.style.left = `${node.x}px`;
+        card.style.top = `${node.y}px`;
+        card.style.width = `${NODE_W}px`;
+        card.style.opacity = isDim ? "0.22" : "1";
+        card.setAttribute("data-node-id", node.id);
+
+        const hdr = document.createElement("div");
+        hdr.className = "node-hdr";
+        hdr.innerHTML = `
+          <div class="node-icon"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">${NODE_ICONS[node.icon] || NODE_ICONS.spec}</svg></div>
+          <div class="node-titles">
+            <div class="node-title truncate">${esc(node.id)}</div>
+            <div class="node-sub truncate">${esc(node.subtitle || node.kind || "")}</div>
+          </div>
+          <span class="node-grip" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+              <circle cx="5.5" cy="4" r="1.1" fill="currentColor"/><circle cx="10.5" cy="4" r="1.1" fill="currentColor"/>
+              <circle cx="5.5" cy="8" r="1.1" fill="currentColor"/><circle cx="10.5" cy="8" r="1.1" fill="currentColor"/>
+              <circle cx="5.5" cy="12" r="1.1" fill="currentColor"/><circle cx="10.5" cy="12" r="1.1" fill="currentColor"/>
+            </svg>
+          </span>`;
+        card.appendChild(hdr);
+
+        let suppressClick = false;
+        card.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== undefined && ev.button !== 0) return;
+          if (ev.target.closest("[data-expand-node], [data-field-row]")) { ev.stopPropagation(); return; }
+          ev.stopPropagation();
+          const spx = ev.clientX, spy = ev.clientY, snx = node.x, sny = node.y, pid = ev.pointerId;
+          let moved = false;
+          const onMove = (me) => {
+            if (!moved && Math.hypot(me.clientX - spx, me.clientY - spy) < 5) return;
+            if (!moved) {
+              moved = true;
+              card.classList.add("is-dragging");
+              if (card.setPointerCapture) { try { card.setPointerCapture(pid); } catch (_e) {} }
+            }
+            node.x = Math.round(snx + (me.clientX - spx) / cam.scale);
+            node.y = Math.round(sny + (me.clientY - spy) / cam.scale);
+            card.style.left = `${node.x}px`;
+            card.style.top = `${node.y}px`;
+            document.getElementById("btn-reset-layout").removeAttribute("hidden");
+            resolveOverlaps(node.id, false);
+            renderWires(edgesPool, focus);
+          };
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
+            if (moved) {
+              card.classList.remove("is-dragging");
+              suppressClick = true;
+              resolveOverlaps(node.id, false);
+              renderWires(edgesPool, focus);
+            }
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
+        });
+
+        hdr.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (suppressClick) { suppressClick = false; return; }
+          selection = { type: "node", id: node.id };
+          if (!sidebarOpen) toggleSidebar(true);
+          renderAll();
+        });
+        hdr.addEventListener("dblclick", (ev) => { ev.stopPropagation(); toggleNodeExpanded(node.id); });
+
+        if (node.workflow && Array.isArray(node.workflow.states) && node.workflow.states.length) {
+          const wf = document.createElement("div");
+          wf.className = "node-wf mono truncate";
+          wf.textContent = `Workflow: ${node.workflow.states.join(" -> ")}`;
+          card.appendChild(wf);
+        }
+
+        const footer = document.createElement("div");
+        footer.className = "node-footer";
+        footer.innerHTML = `
+          ${metricChipsHtml(node, edgesPool)}
+          <button type="button" class="expand-btn" data-expand-node="${esc(node.id)}" title="${isExp ? "Collapse" : "Expand"} fields" aria-label="Toggle ${esc(node.id)} fields">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="${isExp ? "M4 10L8 6L12 10" : "M4 6L8 10L12 6"}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>`;
+        footer.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (suppressClick) { suppressClick = false; return; }
+          if (ev.target.closest("[data-expand-node]")) { toggleNodeExpanded(node.id); return; }
+          selection = { type: "node", id: node.id };
+          if (!sidebarOpen) toggleSidebar(true);
+          renderAll();
+        });
+        card.appendChild(footer);
+
+        if (isExp && (node.fields || []).length) {
+          const tray = document.createElement("div");
+          tray.className = "field-tray";
+          for (const f of node.fields) {
+            const fKey = `${node.id}::${f.name}`;
+            const isSelF = selection?.type === "field" && selection.id === fKey;
+            const inChain = !focus.active || focus.hitFields.size === 0 || focus.hitFields.has(fKey);
+            const row = document.createElement("button");
+            row.type = "button";
+            row.setAttribute("data-field-row", fKey);
+            row.className = `field-row mono${isSelF ? " is-sel" : ""}`;
+            row.style.opacity = inChain ? "1" : "0.38";
+            const tags = (f.tags || []).slice(0, 2).map((t) => {
+              const dyn = t === "JS!" || t === "DP";
+              return `<span class="field-tag"${dyn ? ` style="border-color:${LAYER_STYLE.JS.softBorder};color:${LAYER_STYLE.JS.text};"` : ""}>${esc(t)}</span>`;
+            }).join("");
+            row.innerHTML = `<span class="truncate" style="flex:1;min-width:0;">${esc(f.name)}</span><span class="field-type">${esc((f.type || "").split(" -> ")[0])}</span><span style="display:inline-flex;gap:3px;flex-shrink:0;">${tags}</span>`;
+            row.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              selection = { type: "field", id: fKey };
+              const chain = traceFieldChain(fKey, edgesPool);
+              chain.hitNodes.forEach((nId) => expandedNodes.add(nId));
+              if (!sidebarOpen) toggleSidebar(true);
+              renderAll(node.id, true);
+            });
+            tray.appendChild(row);
+            fieldRowMap.set(fKey, row);
+          }
+          card.appendChild(tray);
+        }
+
+        nodesRoot.appendChild(card);
+        cardElMap.set(node.id, card);
+      }
+
+      resolveOverlaps(overlapAnchor, preferDown);
+      renderWires(edgesPool, focus);
+    }
+
+    function renderWires(edgesPool, focus) {
+      wireSvg.innerHTML = "";
+      overlaySvg.innerHTML = "";
+      const bundled = new Map();
+      const items = [];
+      for (const e of edgesPool) {
+        const srcExp = expandAllFields || expandedNodes.has(e.src);
+        const dstExp = expandAllFields || expandedNodes.has(e.dst);
+        const isHi = focus.hitEdges.has(e.id);
+        const isExact = selection?.type === "edge" && selection.id === e.id;
+        if (!srcExp && !dstExp && !isExact) {
+          const key = `${e.src}->${e.dst}::${e.layer}`;
+          if (!bundled.has(key)) bundled.set(key, { ...e, bundleEdges: [e], isHi });
+          else { const b = bundled.get(key); b.bundleEdges.push(e); b.isHi = b.isHi || isHi; }
+        } else {
+          items.push({ ...e, bundleEdges: [e], isHi });
+        }
+      }
+      bundled.forEach((b) => items.push(b));
+
+      const allRects = nodes.map((n) => {
+        const el = cardElMap.get(n.id);
+        return { id: n.id, x: n.x, y: n.y, w: NODE_W, h: (el && el.offsetHeight > 0) ? el.offsetHeight : 104 };
+      });
+      const rectById = new Map(allRects.map((r) => [r.id, r]));
+      const minAllX = allRects.length ? Math.min(...allRects.map((r) => r.x)) : 0;
+      const directed = new Set(items.map((it) => `${it.src}->${it.dst}`));
+      const pairCounts = new Map();
+      const placedPills = [];
+
+      items.sort((a, b) => Number(a.isHi) - Number(b.isHi));
+
+      for (const item of items) {
+        const srcR = rectById.get(item.src), dstR = rectById.get(item.dst);
+        const srcC = cardElMap.get(item.src), dstC = cardElMap.get(item.dst);
+        if (!srcR || !dstR || !srcC || !dstC) continue;
+
+        const fSrc = fieldRowMap.get(`${item.src}::${item.sf}`);
+        const fDst = fieldRowMap.get(`${item.dst}::${item.tf}`);
+        const fSrcY = fSrc ? srcR.y + (fSrc.offsetParent === srcC ? fSrc.offsetTop : fSrc.offsetTop + (fSrc.parentElement?.offsetTop || 0)) + (fSrc.offsetHeight || 26) / 2 : null;
+        const fDstY = fDst ? dstR.y + (fDst.offsetParent === dstC ? fDst.offsetTop : fDst.offsetTop + (fDst.parentElement?.offsetTop || 0)) + (fDst.offsetHeight || 26) / 2 : null;
+
+        const pk = `${item.src}->${item.dst}`;
+        const pIdx = pairCounts.get(pk) || 0;
+        pairCounts.set(pk, pIdx + 1);
+        const isRev = directed.has(`${item.dst}->${item.src}`) && item.src > item.dst;
+        const obs = allRects.filter((r) => r.id !== item.src && r.id !== item.dst);
+        const routed = routeOrthogonalEdge(srcR, dstR, isRev, pIdx, fSrcY, fDstY, obs, minAllX);
+        const pathD = roundedOrthoPath(routed.pts, 12);
+
+        const st = LAYER_STYLE[item.layer] || LAYER_STYLE.Python;
+        const dim = focus.active && !item.isHi;
+
+        const g = svgEl("g", { class: "wire-group", opacity: dim ? "0.14" : (focus.active ? "0.96" : "0.84") });
+        const strokePath = svgEl("path", {
+          d: pathD, fill: "none", stroke: st.stroke,
+          "stroke-width": focus.active && item.isHi ? "2.2" : "1.6",
+          "stroke-linecap": "round", "stroke-linejoin": "round",
+          class: (animatePulse && !dim) ? "wire-animated" : ""
+        });
+        if (item.layer === "JSON" && !animatePulse) strokePath.setAttribute("stroke-dasharray", "5 4");
+        g.appendChild(strokePath);
+
+        const onWireClick = (ev) => {
+          ev.stopPropagation();
+          selection = item.bundleEdges.length > 1
+            ? { type: "bundle", id: `${item.src}->${item.dst}::${item.layer}`, bundleEdges: item.bundleEdges }
+            : { type: "edge", id: item.id };
+          if (!sidebarOpen) toggleSidebar(true);
+          renderAll();
+        };
+
+        const hit = svgEl("path", { d: pathD, fill: "none", stroke: "transparent", "stroke-width": "14", style: "pointer-events: stroke; cursor: pointer;" });
+        hit.addEventListener("click", onWireClick);
+        g.appendChild(hit);
+        wireSvg.appendChild(g);
+
+        if (!dim) {
+          overlaySvg.appendChild(svgEl("circle", { cx: routed.start.x, cy: routed.start.y, r: "3.6", fill: st.stroke, stroke: "var(--card)", "stroke-width": "1.5" }));
+          overlaySvg.appendChild(svgEl("circle", { cx: routed.end.x, cy: routed.end.y, r: "3.6", fill: st.stroke, stroke: "var(--card)", "stroke-width": "1.5" }));
+        }
+
+        const showPill = !dim && (item.bundleEdges.length > 1 || (!expandAllFields && expandedNodes.size === 0) || (focus.active && item.isHi));
+        if (showPill) {
+          const rawLbl = item.bundleEdges.length > 1
+            ? `${item.bundleLabel} (${item.bundleEdges.length})`
+            : (expandedNodes.size > 0 || expandAllFields ? `${item.sf} -> ${item.tf}` : item.bundleLabel);
+          const txt = rawLbl.length > 26 ? rawLbl.slice(0, 24) + ".." : rawLbl;
+          const pillW = Math.max(72, txt.length * 6.1 + 20), pillH = 22;
+          const pos = placePillCleanly(routed.pts, pillW, pillH, allRects, placedPills);
+          placedPills.push({ x: pos.x, y: pos.y, w: pillW, h: pillH });
+
+          const pg = svgEl("g", { style: "pointer-events: auto; cursor: pointer;" });
+          pg.appendChild(svgEl("rect", { x: pos.x - pillW / 2, y: pos.y - pillH / 2, width: pillW, height: pillH, rx: pillH / 2, fill: "var(--card)", stroke: st.stroke, "stroke-width": "1.3" }));
+          const tEl = svgEl("text", { x: pos.x, y: pos.y + 3.5, "text-anchor": "middle", fill: "var(--fg)", "font-size": "10.5", "font-weight": "500" });
+          tEl.textContent = txt;
+          pg.appendChild(tEl);
+          pg.addEventListener("click", onWireClick);
+          overlaySvg.appendChild(pg);
+        }
+      }
+    }
+
+    function renderDropdown() {
+      const menu = document.getElementById("flow-dropdown");
+      menu.innerHTML = "";
+      for (const p of PRESET_LIST) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `dropdown-item${activePreset === p.id ? " is-selected" : ""}`;
+        btn.innerHTML = `<span class="truncate">${esc(p.title)}</span><span class="mono" style="color:var(--muted);font-size:11px;">${p.count} DT</span>`;
+        btn.addEventListener("click", () => setPreset(p.id));
+        menu.appendChild(btn);
+      }
+    }
+
+    function renderSidebar() {
+      const edgesPool = getFilteredEdges();
+      const filterPill = document.getElementById("active-filter-pill");
+      const filterDot = document.getElementById("active-filter-dot");
+      const filterLbl = document.getElementById("active-filter-label");
+      const isFiltered = Boolean(selection || activePreset !== "ALL" || activeLayer !== "ALL" || searchQuery);
+      if (!isFiltered) {
+        filterPill.setAttribute("hidden", "");
+      } else {
+        filterPill.removeAttribute("hidden");
+        if (selection?.type === "field") { filterDot.style.background = LAYER_STYLE.Python.stroke; filterLbl.textContent = `Lineage: ${selection.id.replace("::", ".")}`; }
+        else if (selection?.type === "node") { filterDot.style.background = LAYER_STYLE.Python.stroke; filterLbl.textContent = `DocType: ${selection.id}`; }
+        else if (selection?.type === "bundle") { filterDot.style.background = LAYER_STYLE[selection.bundleEdges[0].layer].stroke; filterLbl.textContent = `${selection.bundleEdges[0].src} -> ${selection.bundleEdges[0].dst} (${selection.bundleEdges.length})`; }
+        else if (selection?.type === "edge") { const ed = FIELD_EDGES.find((x) => x.id === selection.id); filterDot.style.background = LAYER_STYLE[ed?.layer || "Python"].stroke; filterLbl.textContent = ed ? `${ed.sf} -> ${ed.tf}` : "Field Carry"; }
+        else if (activeLayer !== "ALL") { filterDot.style.background = LAYER_STYLE[activeLayer].stroke; filterLbl.textContent = `Layer: ${LAYER_STYLE[activeLayer].label}`; }
+        else if (searchQuery) { filterDot.style.background = LAYER_STYLE.Python.stroke; filterLbl.textContent = `Search: "${searchQuery}"`; }
+        else { filterDot.style.background = LAYER_STYLE.JSON.stroke; filterLbl.textContent = `Flow: ${(PRESET_MAP.get(activePreset) || {}).title || activePreset}`; }
+      }
+
+      document.querySelectorAll(".legend-btn").forEach((b) => b.classList.toggle("is-active", b.getAttribute("data-layer") === activeLayer));
+
+      if (selection) {
+        sidebarOverview.setAttribute("hidden", "");
+        sidebarInspector.removeAttribute("hidden");
+        btnSidebarBack.removeAttribute("hidden");
+        renderInspectorDetail(edgesPool);
+        return;
+      }
+
+      sidebarInspector.setAttribute("hidden", "");
+      sidebarOverview.removeAttribute("hidden");
+      btnSidebarBack.setAttribute("hidden", "");
+      sidebarTitle.textContent = "Flow Overview";
+      sidebarSubtitle.textContent = "Frappe Field Lineage & Hook Coverage";
+
+      const wfHost = document.getElementById("workflow-cards-list");
+      wfHost.innerHTML = "";
+      for (const wf of WORKFLOW_SUMMARIES) {
+        const gEdges = FIELD_EDGES.filter((e) => (e.groups || []).includes(wf.id));
+        const pyC = gEdges.filter((e) => e.layer === "Python" || e.layer === "Gate").length;
+        const jsC = gEdges.filter((e) => e.layer === "JS").length;
+        const jsonC = gEdges.filter((e) => e.layer === "JSON").length;
+        const tot = Math.max(1, pyC + jsC + jsonC);
+
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = `wf-card${activePreset === wf.id ? " is-active" : ""}`;
+        card.innerHTML = `
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
+            <div style="min-width:0;">
+              <div class="truncate" style="font-weight:600;font-size:12px;">${esc(wf.title)}</div>
+              <div class="truncate" style="font-size:11px;color:var(--muted);margin-top:2px;">${esc(wf.subtitle)}</div>
+            </div>
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="color:var(--muted);flex-shrink:0;">
+              <path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="prog-track">
+            <div class="prog-seg" style="width:${(pyC / tot) * 100}%;background:#E11D48;"></div>
+            <div class="prog-seg" style="width:${(jsC / tot) * 100}%;background:#0891B2;"></div>
+            <div class="prog-seg" style="width:${(jsonC / tot) * 100}%;background:#16A34A;"></div>
+          </div>
+          <div class="pill-row mono">
+            <span class="mini-pill" style="background:${LAYER_STYLE.Gate.softBg};border-color:${LAYER_STYLE.Gate.softBorder};color:${LAYER_STYLE.Gate.text};"><span class="dot" style="width:6px;height:6px;background:#E11D48;"></span>Py: ${pyC}</span>
+            <span class="mini-pill" style="background:${LAYER_STYLE.Python.softBg};border-color:${LAYER_STYLE.Python.softBorder};color:${LAYER_STYLE.Python.text};"><span class="dot" style="width:6px;height:6px;background:#0891B2;"></span>JS: ${jsC}</span>
+            <span class="mini-pill" style="background:${LAYER_STYLE.JSON.softBg};border-color:${LAYER_STYLE.JSON.softBorder};color:${LAYER_STYLE.JSON.text};"><span class="dot" style="width:6px;height:6px;background:#16A34A;"></span>JSON: ${jsonC}</span>
+          </div>`;
+        card.addEventListener("click", () => setPreset(activePreset === wf.id ? "ALL" : wf.id));
+        wfHost.appendChild(card);
+      }
+
+      const dirHost = document.getElementById("doctype-directory");
+      dirHost.innerHTML = "";
+      const vis = searchQuery
+        ? nodes.filter((n) => `${n.id} ${n.subtitle} ${(n.hooks || []).join(" ")} ${(n.fields || []).map((f) => f.name).join(" ")}`.toLowerCase().includes(searchQuery))
+        : nodes;
+      document.getElementById("directory-count").textContent = String(vis.length);
+
+      for (const n of vis) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "dir-card";
+        item.innerHTML = `
+          <div style="display:flex;align-items:center;gap:10px;">
+            <div class="node-icon" style="width:28px;height:28px;"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">${NODE_ICONS[n.icon] || NODE_ICONS.spec}</svg></div>
+            <div style="min-width:0;flex:1;">
+              <div class="truncate" style="font-size:12px;font-weight:600;">${esc(n.id)}</div>
+              <div class="truncate" style="font-size:11px;color:var(--muted);">${esc(n.subtitle || n.kind || "")}</div>
+            </div>
+          </div>
+          ${metricChipsHtml(n, edgesPool, true)}`;
+        item.addEventListener("click", () => {
+          selection = { type: "node", id: n.id };
+          expandedNodes.add(n.id);
+          renderAll(n.id, true);
+          fitToNodes(new Set([n.id]));
+        });
+        dirHost.appendChild(item);
+      }
+    }
+
+    function renderInspectorDetail(edgesPool) {
+      if (selection.type === "node") {
+        const n = nodeById.get(selection.id);
+        if (!n) return;
+        const rel = edgesPool.filter((e) => e.src === n.id || e.dst === n.id);
+        sidebarTitle.textContent = n.id;
+        sidebarSubtitle.textContent = `${n.kind || "DocType"} · ${n.subtitle || ""}`;
+        sidebarInspector.innerHTML = `
+          ${(n.hooks || []).length ? `<div style="display:flex;flex-direction:column;gap:6px;"><div class="sec-title">hooks.py &amp; Bindings</div>${n.hooks.map((h) => `<div class="insp-box mono">${esc(h)}</div>`).join("")}</div>` : ""}
+          ${n.workflow ? `<div style="display:flex;flex-direction:column;gap:6px;"><div class="sec-title">Workflow: ${esc(n.workflow.name)}</div><div class="pill-row mono">${(n.workflow.states || []).map((s) => `<span class="mini-pill" style="border-color:var(--border);background:var(--bg);">${esc(s)}</span>`).join("")}</div></div>` : ""}
+          ${(n.guards || []).length ? `<div style="display:flex;flex-direction:column;gap:6px;"><div class="sec-title">Validation &amp; Hard Gates</div>${n.guards.map((g) => `<div class="insp-box" style="background:${LAYER_STYLE.Gate.softBg};border-color:${LAYER_STYLE.Gate.softBorder};color:${LAYER_STYLE.Gate.text};">${esc(g)}</div>`).join("")}</div>` : ""}
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <div class="sec-title">Fields (${(n.fields || []).length}) — click to trace</div>
+            ${(n.fields || []).map((f) => `<button type="button" class="insp-btn" data-trace-field="${esc(n.id)}::${esc(f.name)}"><div style="display:flex;justify-content:space-between;gap:8px;width:100%;" class="mono"><strong class="truncate">${esc(f.name)}</strong><span style="color:var(--muted);flex-shrink:0;">${esc(f.type)}</span></div>${f.note ? `<div style="font-size:11px;color:var(--muted);">${esc(f.note)}</div>` : ""}</button>`).join("")}
+          </div>
+          ${rel.length ? `<div style="display:flex;flex-direction:column;gap:6px;"><div class="sec-title">Connected Field Moves (${rel.length})</div>${rel.map((e) => `<button type="button" class="insp-btn mono" data-open-edge="${esc(e.id)}" style="font-size:11px;"><div>${esc(e.src)}.${esc(e.sf)} &rarr; <span style="color:${(LAYER_STYLE[e.layer] || LAYER_STYLE.Python).text};">${esc(e.dst)}.${esc(e.tf)}</span></div><div style="color:var(--muted);font-size:10.5px;">${esc(e.layer)} · ${esc(e.mech)} · ${esc(e.file)}</div></button>`).join("")}</div>` : ""}`;
+      } else if (selection.type === "field") {
+        const [dtId, fname] = selection.id.split("::");
+        const n = nodeById.get(dtId);
+        const f = (n?.fields || []).find((x) => x.name === fname);
+        const chain = traceFieldChain(selection.id, edgesPool);
+        const hops = edgesPool.filter((e) => chain.hitEdges.has(e.id));
+        sidebarTitle.textContent = fname;
+        sidebarSubtitle.textContent = `Field Lineage · ${dtId}`;
+        sidebarInspector.innerHTML = `
+          <div class="insp-box">
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">Fieldtype</span><strong class="mono">${esc(f?.type || "-")}</strong></div>
+            <div class="pill-row mono">${(f?.tags?.length ? f.tags : ["Standard"]).map((t) => `<span class="field-tag">${esc(t)}</span>`).join("")}</div>
+            ${f?.note ? `<div style="color:var(--muted);">${esc(f.note)}</div>` : ""}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div class="sec-title">Multi-Hop Transitive Chain (${hops.length} hop${hops.length === 1 ? "" : "s"})</div>
+            ${hops.length ? hops.map((e) => `<button type="button" class="insp-btn" data-open-edge="${esc(e.id)}"><div class="mono" style="font-size:11px;font-weight:600;">${esc(e.src)}.${esc(e.sf)} &rarr; <span style="color:${(LAYER_STYLE[e.layer] || LAYER_STYLE.Python).text};">${esc(e.dst)}.${esc(e.tf)}</span></div><div class="mono" style="font-size:10.5px;color:var(--muted);">${esc(e.layer)} · ${esc(e.mech)}</div><div style="font-size:10.5px;color:var(--muted);">${esc(e.hook)}</div><div class="mono" style="font-size:10.5px;color:var(--link);word-break:break-all;">${esc(e.file)}</div></button>`).join("") : `<div style="color:var(--muted);">No cross-DocType hops under current filter.</div>`}
+          </div>`;
+      } else if (selection.type === "bundle") {
+        const list = selection.bundleEdges || [];
+        const first = list[0];
+        sidebarTitle.textContent = first ? first.bundleLabel : "Field Bundle";
+        sidebarSubtitle.textContent = first ? `${first.src} -> ${first.dst} (${list.length})` : "";
+        sidebarInspector.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px;">${list.map((e) => `<button type="button" class="insp-btn" data-trace-field="${esc(e.src)}::${esc(e.sf)}"><div class="mono" style="font-size:11px;font-weight:600;">${esc(e.src)}.${esc(e.sf)} &rarr; <span style="color:${(LAYER_STYLE[e.layer] || LAYER_STYLE.Python).text};">${esc(e.dst)}.${esc(e.tf)}</span></div><div class="mono" style="font-size:10.5px;color:var(--muted);">${esc(e.layer)} · ${esc(e.mech)}</div><div style="font-size:10.5px;color:var(--muted);">${esc(e.hook)}</div><div class="mono" style="font-size:10.5px;color:var(--link);word-break:break-all;">${esc(e.file)}</div></button>`).join("")}</div>`;
+      } else if (selection.type === "edge") {
+        const e = FIELD_EDGES.find((x) => x.id === selection.id);
+        if (!e) return;
+        sidebarTitle.textContent = `${e.sf} -> ${e.tf}`;
+        sidebarSubtitle.textContent = `${e.layer} · ${e.bundleLabel}`;
+        sidebarInspector.innerHTML = `
+          <div class="insp-box">
+            <div><span style="color:var(--muted);">Source:</span> <strong class="mono">${esc(e.src)}.${esc(e.sf)}</strong></div>
+            <div><span style="color:var(--muted);">Target:</span> <strong class="mono" style="color:${(LAYER_STYLE[e.layer] || LAYER_STYLE.Python).text};">${esc(e.dst)}.${esc(e.tf)}</strong></div>
+            <div><span style="color:var(--muted);">Mechanism:</span> <span class="mono">${esc(e.mech)}</span></div>
+            <div><span style="color:var(--muted);">hooks.py Trigger:</span> <strong>${esc(e.hook)}</strong></div>
+            <div><span style="color:var(--muted);">Citation:</span> <span class="mono" style="color:var(--link);word-break:break-all;">${esc(e.file)}</span></div>
+          </div>
+          <button type="button" class="primary-btn" data-trace-field="${esc(e.src)}::${esc(e.sf)}">Trace Full Multi-Hop Lineage</button>`;
+      }
+
+      sidebarInspector.querySelectorAll("[data-trace-field]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const fk = btn.getAttribute("data-trace-field");
+          if (!fk) return;
+          selection = { type: "field", id: fk };
+          const ch = traceFieldChain(fk, getFilteredEdges());
+          ch.hitNodes.forEach((nId) => expandedNodes.add(nId));
+          renderAll(fk.split("::")[0], true);
+        });
+      });
+      sidebarInspector.querySelectorAll("[data-open-edge]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const eid = btn.getAttribute("data-open-edge");
+          if (!eid) return;
+          selection = { type: "edge", id: eid };
+          renderAll();
+        });
+      });
+    }
+
+    function renderAll(anchor = null, preferDown = false) {
+      renderCanvas(anchor, preferDown);
+      renderSidebar();
+      renderDropdown();
+    }
+
+    function syncToolbar() {
+      const f = document.getElementById("btn-toggle-fields");
+      f.setAttribute("aria-pressed", String(expandAllFields));
+      f.classList.toggle("is-active", expandAllFields);
+      const p = document.getElementById("btn-toggle-pulse");
+      p.setAttribute("aria-pressed", String(animatePulse));
+      p.classList.toggle("is-active", animatePulse);
+      const s = document.getElementById("btn-toggle-sidebar");
+      s.setAttribute("aria-pressed", String(sidebarOpen));
+      s.classList.toggle("is-active", sidebarOpen);
+    }
+
+    function toggleSidebar(open) {
+      sidebarOpen = open;
+      if (sidebarOpen) { sidebarEl.removeAttribute("hidden"); btnReopenSidebar.setAttribute("hidden", ""); }
+      else { sidebarEl.setAttribute("hidden", ""); btnReopenSidebar.removeAttribute("hidden"); }
+      syncToolbar();
+    }
+
+    function setPreset(id) {
+      activePreset = id;
+      selection = null;
+      const p = PRESET_MAP.get(id) || PRESET_LIST[0];
+      document.getElementById("flow-title-text").textContent = p.title;
+      document.getElementById("flow-subtitle-text").textContent = p.subtitle;
+      document.getElementById("flow-dropdown").setAttribute("hidden", "");
+      document.getElementById("btn-flow-menu").setAttribute("aria-expanded", "false");
+      renderAll();
+      if (id === "ALL") fitToNodes();
+      else {
+        const hit = new Set();
+        nodes.forEach((n) => { if ((n.groups || []).includes(id)) hit.add(n.id); });
+        getFilteredEdges().forEach((e) => { hit.add(e.src); hit.add(e.dst); });
+        fitToNodes(hit);
+      }
+    }
+
+    function clearSelection() {
+      selection = null;
+      activeLayer = "ALL";
+      activePreset = "ALL";
+      searchQuery = "";
+      document.getElementById("sidebar-search").value = "";
+      const p = PRESET_LIST[0];
+      document.getElementById("flow-title-text").textContent = p.title;
+      document.getElementById("flow-subtitle-text").textContent = p.subtitle;
+      renderAll();
+    }
+
+    // Pan & wheel zoom
+    let panning = false, panStart = null, panOrigin = null, panDist = 0;
+    viewport.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button, input, .flow-node, [style*='pointer-events: auto'], [style*='pointer-events: stroke']")) return;
+      panning = true; panDist = 0;
+      panStart = { x: e.clientX, y: e.clientY };
+      panOrigin = { x: e.clientX - cam.x, y: e.clientY - cam.y };
+      if (viewport.setPointerCapture) { try { viewport.setPointerCapture(e.pointerId); } catch (_e) {} }
+    });
+    viewport.addEventListener("pointermove", (e) => {
+      if (!panning || !panOrigin) return;
+      panDist = Math.hypot(e.clientX - panStart.x, e.clientY - panStart.y);
+      cam.x = e.clientX - panOrigin.x;
+      cam.y = e.clientY - panOrigin.y;
+      applyCamera();
+    });
+    viewport.addEventListener("pointerup", () => {
+      if (panning && panDist < 5 && selection) { selection = null; renderAll(); }
+      panning = false; panOrigin = null; panStart = null;
+    });
+    viewport.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) zoomCenter(e.deltaY < 0 ? 1.1 : 0.9);
+      else { cam.x -= e.deltaX; cam.y -= e.deltaY; applyCamera(); }
+    }, { passive: false });
+
+    // Controls
+    const btnFlowMenu = document.getElementById("btn-flow-menu");
+    const flowDropdown = document.getElementById("flow-dropdown");
+    btnFlowMenu.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const open = flowDropdown.hasAttribute("hidden");
+      if (open) flowDropdown.removeAttribute("hidden"); else flowDropdown.setAttribute("hidden", "");
+      btnFlowMenu.setAttribute("aria-expanded", String(open));
+    });
+    document.getElementById("btn-toggle-fields").addEventListener("click", () => {
+      expandAllFields = !expandAllFields;
+      if (!expandAllFields) expandedNodes.clear();
+      syncToolbar();
+      renderAll(null, expandAllFields);
+    });
+    document.getElementById("btn-toggle-pulse").addEventListener("click", () => {
+      animatePulse = !animatePulse;
+      syncToolbar();
+      renderCanvas();
+    });
+    document.getElementById("btn-toggle-sidebar").addEventListener("click", () => toggleSidebar(!sidebarOpen));
+    document.getElementById("btn-close-sidebar").addEventListener("click", () => toggleSidebar(false));
+    btnReopenSidebar.addEventListener("click", () => toggleSidebar(true));
+    document.getElementById("btn-toggle-theme").addEventListener("click", () => document.getElementById("app-shell").classList.toggle("theme-light"));
+    btnSidebarBack.addEventListener("click", () => { selection = null; renderAll(); });
+
+    document.querySelectorAll(".legend-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const l = btn.getAttribute("data-layer");
+        activeLayer = activeLayer === l ? "ALL" : l;
+        selection = null;
+        renderAll();
+      });
+    });
+
+    document.getElementById("sidebar-search").addEventListener("input", (e) => {
+      searchQuery = e.target.value.trim().toLowerCase();
+      if (searchQuery) {
+        nodes.forEach((n) => {
+          if ((n.fields || []).some((f) => `${f.name} ${f.type} ${f.note}`.toLowerCase().includes(searchQuery))) expandedNodes.add(n.id);
+        });
+      }
+      renderAll();
+    });
+    document.getElementById("btn-dismiss-coverage").addEventListener("click", () => document.getElementById("coverage-card").setAttribute("hidden", ""));
+    document.getElementById("btn-reset-filters").addEventListener("click", () => { clearSelection(); fitToNodes(); });
+    document.getElementById("btn-clear-selection").addEventListener("click", () => { clearSelection(); fitToNodes(); });
+    document.getElementById("btn-reset-layout").addEventListener("click", () => {
+      INITIAL_NODES.forEach((orig) => { const cur = nodeById.get(orig.id); if (cur) { cur.x = orig.x; cur.y = orig.y; } });
+      document.getElementById("btn-reset-layout").setAttribute("hidden", "");
+      renderAll();
+      fitToNodes();
+    });
+    document.getElementById("btn-zoom-in").addEventListener("click", () => zoomCenter(1.16));
+    document.getElementById("btn-zoom-out").addEventListener("click", () => zoomCenter(0.85));
+    document.getElementById("btn-zoom-fit").addEventListener("click", () => fitToNodes());
+
+    document.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT") { if (e.key === "Escape") { e.target.blur(); clearSelection(); } return; }
+      if (e.key === "/") { e.preventDefault(); if (!sidebarOpen) toggleSidebar(true); selection = null; renderSidebar(); document.getElementById("sidebar-search").focus(); }
+      else if (e.key === "Escape") { flowDropdown.setAttribute("hidden", ""); clearSelection(); }
+      else if (e.key === "0") fitToNodes();
+      else if (e.key.toLowerCase() === "e") document.getElementById("btn-toggle-fields").click();
+    });
+    document.addEventListener("click", (ev) => {
+      if (!ev.target.closest("#btn-flow-menu, #flow-dropdown")) {
+        flowDropdown.setAttribute("hidden", "");
+        btnFlowMenu.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    // Boot
+    document.getElementById("flow-title-text").textContent = PRESET_LIST[0].title;
+    document.getElementById("flow-subtitle-text").textContent = PRESET_LIST[0].subtitle;
+    document.getElementById("coverage-summary-text").innerHTML =
+      `<strong style="color:var(--fg);">${FIELD_EDGES.length}</strong> carries traced across <strong style="color:var(--fg);">${nodes.length}</strong> DocTypes`;
+    syncToolbar();
+    renderAll();
+    if (nodes.length > 20 && WORKFLOW_SUMMARIES.length) {
+      const leadCluster = WORKFLOW_SUMMARIES[0].id;
+      const leadIds = new Set(nodes.filter((n) => (n.groups || []).includes(leadCluster)).map((n) => n.id));
+      fitToNodes(leadIds.size ? leadIds : null);
+    } else {
+      fitToNodes();
+    }
+    window.addEventListener("resize", () => fitToNodes());
+  </script>
+</body>
+</html>
