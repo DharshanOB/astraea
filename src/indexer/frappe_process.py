@@ -19,6 +19,7 @@ from indexer.frappe_deps import (
 )
 from indexer.process_mining import (
     NEW_SENTINEL,
+    PAYMENT_REF_TARGETS,
     SEEDED_LINK_SPECS,
     SEEDED_SETTING_GATES,
     STANDARD_FRAPPE_APPS,
@@ -70,6 +71,7 @@ class FrappeProcessExtractor:
         self._overridden_methods: dict[str, str] = {}
         self._overridden_classes: dict[str, str] = {}
         self._workflows_by_doctype: dict[str, WorkflowSpec] = {}
+        self._custom_fn_creates: dict[str, set[str]] = {}
 
     def extract(self) -> ProcessGraph:
         """Run all static extraction passes and return populated ProcessGraph."""
@@ -113,28 +115,26 @@ class FrappeProcessExtractor:
             dt = str(rec.get("document_type", "") or "").strip()
             if not dt:
                 continue
-            states = [
-                str(s.get("state", "") or "").strip()
-                for s in (rec.get("states") or [])
-                if isinstance(s, dict) and s.get("state")
-            ]
+            states, st_docstatus, st_updates = _parse_workflow_states_meta(rec.get("states"))
             rules: list[WorkflowTransitionRule] = []
             for tr in rec.get("transitions") or []:
                 if not isinstance(tr, dict):
                     continue
                 cond = str(tr.get("condition", "") or "").strip()
                 parsed_f, parsed_op, parsed_v = _parse_workflow_condition(cond)
+                allowed_list = _normalize_role_list(tr.get("allowed"))
                 rules.append(
                     WorkflowTransitionRule(
                         state=str(tr.get("state", "") or "").strip(),
                         action=str(tr.get("action", "") or "").strip(),
                         next_state=str(tr.get("next_state", "") or "").strip(),
-                        allowed_role=str(tr.get("allowed", "") or "").strip(),
+                        allowed_role=", ".join(allowed_list),
                         condition=cond,
                         machine_checkable=parsed_f is not None,
                         parsed_field=parsed_f,
                         parsed_op=parsed_op,
                         parsed_value=parsed_v,
+                        allowed_roles=allowed_list,
                     )
                 )
             self._workflows_by_doctype[dt] = WorkflowSpec(
@@ -142,6 +142,8 @@ class FrappeProcessExtractor:
                 doctype=dt,
                 states=states,
                 transitions=rules,
+                state_docstatus=st_docstatus,
+                state_update_fields=st_updates,
             )
 
     def _parse_workflow_python(
@@ -209,41 +211,33 @@ class FrappeProcessExtractor:
                     or not trans_seq
                 ):
                     continue
-                parsed_states: list[str] = []
-                if isinstance(states_seq, (list, tuple)):
-                    for st in states_seq:
-                        if isinstance(st, (list, tuple)) and st and isinstance(st[0], str):
-                            parsed_states.append(st[0])
-                        elif isinstance(st, dict) and st.get("state"):
-                            parsed_states.append(str(st["state"]))
-                        elif isinstance(st, str):
-                            parsed_states.append(st)
+                parsed_states, st_docstatus, st_updates = _parse_workflow_states_meta(states_seq)
                 parsed_rules: list[WorkflowTransitionRule] = []
                 for tr in trans_seq:
                     if isinstance(tr, dict):
                         cond = str(tr.get("condition", "") or "").strip()
                         pf, pop, pv = _parse_workflow_condition(cond)
+                        allowed_list = _normalize_role_list(tr.get("allowed"))
                         parsed_rules.append(
                             WorkflowTransitionRule(
                                 state=str(tr.get("state", "") or ""),
                                 action=str(tr.get("action", "") or ""),
                                 next_state=str(tr.get("next_state", "") or ""),
-                                allowed_role=str(tr.get("allowed", "") or ""),
+                                allowed_role=", ".join(allowed_list),
                                 condition=cond,
                                 machine_checkable=pf is not None,
                                 parsed_field=pf,
                                 parsed_op=pop,
                                 parsed_value=pv,
+                                allowed_roles=allowed_list,
                             )
                         )
                     elif isinstance(tr, (list, tuple)) and len(tr) >= 4:
                         st_from, action_lbl, st_to, allowed_raw = tr[:4]
                         if not (isinstance(st_from, str) and isinstance(action_lbl, str)):
                             continue
-                        if isinstance(allowed_raw, (list, tuple)):
-                            allowed_str = ", ".join(str(r) for r in allowed_raw if r)
-                        else:
-                            allowed_str = str(allowed_raw or "")
+                        allowed_list = _normalize_role_list(allowed_raw)
+                        allowed_str = ", ".join(allowed_list)
                         cond = str(tr[4] or "").strip() if len(tr) > 4 else ""
                         pf, pop, pv = _parse_workflow_condition(cond)
                         parsed_rules.append(
@@ -257,6 +251,7 @@ class FrappeProcessExtractor:
                                 parsed_field=pf,
                                 parsed_op=pop,
                                 parsed_value=pv,
+                                allowed_roles=allowed_list,
                             )
                         )
                 if parsed_rules:
@@ -265,6 +260,8 @@ class FrappeProcessExtractor:
                         doctype=dt_name,
                         states=parsed_states,
                         transitions=parsed_rules,
+                        state_docstatus=st_docstatus,
+                        state_update_fields=st_updates,
                     )
 
         # 2) Legacy single-DocType dict-list pattern: `SPEC_TRANSITIONS = [...]`
@@ -300,13 +297,7 @@ class FrappeProcessExtractor:
             )
         if not rules:
             return
-        states: list[str] = []
-        if isinstance(raw_states, list):
-            for st in raw_states:
-                if isinstance(st, dict) and st.get("state"):
-                    states.append(str(st["state"]))
-                elif isinstance(st, str):
-                    states.append(st)
+        states, st_docstatus, st_updates = _parse_workflow_states_meta(raw_states)
         self._workflows_by_doctype.setdefault(
             doc_type,
             WorkflowSpec(
@@ -314,6 +305,8 @@ class FrappeProcessExtractor:
                 doctype=doc_type,
                 states=states,
                 transitions=rules,
+                state_docstatus=st_docstatus,
+                state_update_fields=st_updates,
             ),
         )
 
@@ -342,7 +335,9 @@ class FrappeProcessExtractor:
                     continue
 
                 approved_state = str(item.get("approved_state") or approved_default).strip()
-                explicit_states = _parse_workflow_state_list(item.get("states"))
+                explicit_states, explicit_ds, explicit_upd = _parse_workflow_states_meta(
+                    item.get("states")
+                )
                 extra_states = [
                     str(s).strip()
                     for s in (item.get("extra_states") or [])
@@ -353,6 +348,12 @@ class FrappeProcessExtractor:
                         ["Draft", approved_state, *extra_states, "Rejected", cancelled_state]
                     )
                 )
+                st_docstatus = explicit_ds or {
+                    "Draft": 0,
+                    approved_state: 1,
+                    "Rejected": 0,
+                    cancelled_state: 2,
+                }
 
                 rules = _parse_explicit_dict_transitions(item.get("transitions"))
                 if not rules:
@@ -367,6 +368,11 @@ class FrappeProcessExtractor:
                         doctype=dt_name,
                         states=states,
                         transitions=rules,
+                        requesters=_normalize_role_list(item.get("requesters")),
+                        direct_approvers=_normalize_role_list(item.get("direct")),
+                        approvers=_normalize_role_list(item.get("approvers")),
+                        state_docstatus=st_docstatus,
+                        state_update_fields=explicit_upd,
                     )
 
     def _register_doctype_nodes(self) -> None:
@@ -378,9 +384,7 @@ class FrappeProcessExtractor:
                 continue
             roles = sorted({p.role for p in meta.permissions if p.permlevel == 0 and p.role})
             lane, lane_source = _assign_lane(dt_name, roles, meta.module)
-            is_custom = meta.app in self.graph.custom_app_names or (
-                meta.app not in STANDARD_FRAPPE_APPS
-            )
+            is_custom = self._is_custom_app_name(meta.app)
             wf = self._workflows_by_doctype.get(dt_name)
             self.graph.add_node(
                 ProcessNode(
@@ -453,6 +457,7 @@ class FrappeProcessExtractor:
 
     def _scan_python_flows(self) -> None:
         self._register_helper_class_links()
+        self._collect_custom_helper_creations()
         for app in self.dep_index.apps:
             if not app.is_custom and not self.include_dependency_flows:
                 continue
@@ -463,7 +468,7 @@ class FrappeProcessExtractor:
 
             before_count = len(self.graph.transitions)
             app_root = Path(app.root)
-            is_custom = app.is_custom or (app.name not in STANDARD_FRAPPE_APPS)
+            is_custom = self._is_custom_app_name(app.name)
             for py_path in _iter_python_files(app_root, is_custom=app.is_custom):
                 try:
                     text = py_path.read_text(encoding="utf-8", errors="replace")
@@ -505,6 +510,49 @@ class FrappeProcessExtractor:
             / f"{app.name}-proc-v2-{app.commit_sha[:12]}.json"
         )
 
+    def _collect_custom_helper_creations(self) -> None:
+        """Build 2-pass intra-app helper index mapping function names -> created DocTypes."""
+        direct: dict[str, set[str]] = {}
+        calls_out: dict[str, set[str]] = {}
+        for app in self.dep_index.apps:
+            if not app.is_custom:
+                continue
+            for py_path in _iter_python_files(Path(app.root), is_custom=True):
+                try:
+                    text = py_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "def " not in text:
+                    continue
+                tree = _safe_parse(text, py_path)
+                if tree is None:
+                    continue
+                for _cls, fn_node in _iter_function_scopes(tree):
+                    fn_name = fn_node.name
+                    if not fn_name or fn_name.startswith("__"):
+                        continue
+                    for call in _iter_calls(fn_node):
+                        tgt, _ = _extract_doc_creation_target(tree, fn_node, call)
+                        if tgt and tgt != "?":
+                            direct.setdefault(fn_name, set()).add(tgt)
+                        callee = _call_short_name(call.func)
+                        if callee and callee != fn_name:
+                            calls_out.setdefault(fn_name, set()).add(callee)
+        resolved = {k: set(v) for k, v in direct.items()}
+        for _ in range(3):
+            changed = False
+            for caller, callees in calls_out.items():
+                for callee in callees:
+                    if callee in resolved:
+                        bucket = resolved.setdefault(caller, set())
+                        before = len(bucket)
+                        bucket.update(resolved[callee])
+                        if len(bucket) > before:
+                            changed = True
+            if not changed:
+                break
+        self._custom_fn_creates = {k: v for k, v in resolved.items() if v}
+
     def _register_helper_class_links(self) -> None:
         """Propagate source DocType when a DocType controller instantiates HelperClass(self)."""
         for dt_name, meta in self.dep_index.doctypes.items():
@@ -538,7 +586,7 @@ class FrappeProcessExtractor:
             return False
         if not isinstance(raw_list, list):
             return False
-        is_custom = app.is_custom or (app.name not in STANDARD_FRAPPE_APPS)
+        is_custom = self._is_custom_app_name(app.name)
         for item in raw_list:
             if not isinstance(item, dict):
                 continue
@@ -618,6 +666,8 @@ class FrappeProcessExtractor:
             source_dt=from_node,
             doctypes=self.dep_index.doctypes,
         )
+        if not partial and _ast_dict_has_non_null_condition(map_arg):
+            partial = True
 
         postproc_arg = _pos_or_kw(call, 4, "postprocess")
         if isinstance(postproc_arg, ast.Name) and postproc_arg.id in fn_defs:
@@ -686,11 +736,14 @@ class FrappeProcessExtractor:
                 scope_src = helper_sources[fn_node.name]
             get_doc_sources = _collect_get_doc_sources(fn_node)
             var_links = _collect_var_appends_and_sets(fn_node)
+            direct_created: list[str] = []
 
             for call in _iter_calls(fn_node):
                 target_dt, target_var = _extract_doc_creation_target(tree, fn_node, call)
                 if not target_dt:
                     continue
+                if target_dt != "?":
+                    direct_created.append(target_dt)
 
                 if hook_sources:
                     sources = hook_sources
@@ -728,6 +781,37 @@ class FrappeProcessExtractor:
                         overridden_by=self._overridden_methods.get(dotted),
                         missing_link_target=missing_target,
                     )
+
+            # Propagate cross-module helper creations (e.g. Website RFQ -> HD Ticket)
+            caller_srcs: list[str] = []
+            if hook_sources:
+                caller_srcs = [s for s, _ in hook_sources]
+            elif scope_src:
+                caller_srcs = [scope_src]
+            elif direct_created:
+                caller_srcs = [direct_created[0]]
+            elif get_doc_sources:
+                caller_srcs = [get_doc_sources[0]]
+            if is_custom and self._custom_fn_creates and caller_srcs:
+                for call in _iter_calls(fn_node):
+                    callee = _call_short_name(call.func)
+                    for h_dt in sorted(self._custom_fn_creates.get(callee, ())):
+                        for caller_src in caller_srcs:
+                            if h_dt == caller_src:
+                                continue
+                            self._ensure_node_exists(caller_src, is_custom=True, app=app.name)
+                            self._ensure_node_exists(h_dt, is_custom=True, app=app.name)
+                            self._emit_transition(
+                                from_node=caller_src,
+                                to_node=h_dt,
+                                kind="WhitelistedAPI" if is_wl else "HandBuilt",
+                                method=f"{dotted}->{callee}",
+                                app=app.name,
+                                source_file=rel_path,
+                                source_line=call.lineno,
+                                is_custom_app=True,
+                                inferred_via=callee,
+                            )
 
     def _infer_scope_source_doctype(
         self,
@@ -799,8 +883,8 @@ class FrappeProcessExtractor:
                     if target_dt not in self.dep_index.doctypes or target_dt == src_dt:
                         continue
                     is_custom = (
-                        src_meta.app not in STANDARD_FRAPPE_APPS
-                        or self.dep_index.doctypes[target_dt].app not in STANDARD_FRAPPE_APPS
+                        self._is_custom_app_name(src_meta.app)
+                        or self._is_custom_app_name(self.dep_index.doctypes[target_dt].app)
                     )
                     lf: str | None = None
                     if isinstance(non_std, dict) and target_dt in non_std and non_std[target_dt]:
@@ -823,7 +907,7 @@ class FrappeProcessExtractor:
         for dt_name, meta in self.dep_index.doctypes.items():
             if meta.istable or dt_name not in self.graph.nodes:
                 continue
-            is_custom = meta.app not in STANDARD_FRAPPE_APPS
+            is_custom = self._is_custom_app_name(meta.app)
             if "return_against" in meta.link_fields:
                 self._emit_transition(
                     from_node=dt_name,
@@ -860,7 +944,30 @@ class FrappeProcessExtractor:
                     source_file=meta.json_path,
                     source_line=1,
                     link_field=spec.name_field,
-                    is_custom_app=meta.app not in STANDARD_FRAPPE_APPS,
+                    is_custom_app=self._is_custom_app_name(meta.app),
+                )
+        # Materialize dynamic payment reference links (e.g., PO/PI/SO/SI -> Payment Entry)
+        if "Payment Entry" in self.graph.nodes:
+            pe_meta = self.dep_index.doctypes.get("Payment Entry")
+            for src_dt in sorted(PAYMENT_REF_TARGETS.get("Payment Entry Reference", ())):
+                if src_dt not in self.graph.nodes:
+                    continue
+                src_meta = self.dep_index.doctypes.get(src_dt)
+                self._emit_transition(
+                    from_node=src_dt,
+                    to_node="Payment Entry",
+                    kind="Payment Reference",
+                    method="Payment Entry Reference.reference_name",
+                    app=pe_meta.app if pe_meta else "",
+                    source_file=pe_meta.json_path if pe_meta else "",
+                    source_line=1,
+                    link_child_doctype="Payment Entry Reference",
+                    link_field="reference_name",
+                    requires_submitted=True,
+                    is_custom_app=(
+                        self._is_custom_app_name(pe_meta.app) if pe_meta else False
+                    )
+                    or (self._is_custom_app_name(src_meta.app) if src_meta else False),
                 )
 
     def _attach_setting_gates(self) -> None:
@@ -877,6 +984,11 @@ class FrappeProcessExtractor:
                         plain_label=label,
                     )
                 )
+
+    def _is_custom_app_name(self, app_name: str) -> bool:
+        if self.graph.custom_app_names:
+            return app_name in self.graph.custom_app_names
+        return app_name not in STANDARD_FRAPPE_APPS
 
     def _ensure_node_exists(self, node_id: str, *, is_custom: bool, app: str) -> None:
         if node_id in (NEW_SENTINEL, "?") or not node_id:
@@ -1062,18 +1174,54 @@ def _collect_template_transition_calls(
     return found
 
 
-def _parse_workflow_state_list(raw_states: Any) -> list[str]:
+def _parse_workflow_states_meta(
+    raw_states: Any,
+) -> tuple[list[str], dict[str, int], dict[str, str]]:
+    """Extract ordered workflow states alongside optional `doc_status` and `update_field`."""
     states: list[str] = []
+    docstatus_map: dict[str, int] = {}
+    update_fields: dict[str, str] = {}
     if not isinstance(raw_states, (list, tuple)):
-        return states
+        return states, docstatus_map, update_fields
     for st in raw_states:
         if isinstance(st, (list, tuple)) and st and isinstance(st[0], str):
-            states.append(st[0])
+            sname = st[0].strip()
+            if not sname:
+                continue
+            states.append(sname)
+            if len(st) > 1 and isinstance(st[1], int) and not isinstance(st[1], bool):
+                docstatus_map[sname] = st[1]
         elif isinstance(st, dict) and st.get("state"):
-            states.append(str(st["state"]))
+            sname = str(st["state"]).strip()
+            if not sname:
+                continue
+            states.append(sname)
+            if "doc_status" in st and st["doc_status"] is not None:
+                try:
+                    docstatus_map[sname] = int(st["doc_status"])
+                except (TypeError, ValueError):
+                    pass
+            upd = str(st.get("update_field") or "").strip()
+            if upd:
+                update_fields[sname] = upd
         elif isinstance(st, str) and st.strip():
             states.append(st.strip())
-    return states
+    return states, docstatus_map, update_fields
+
+
+def _parse_workflow_state_list(raw_states: Any) -> list[str]:
+    return _parse_workflow_states_meta(raw_states)[0]
+
+
+def _normalize_role_list(raw: Any) -> list[str]:
+    """Normalize a string or sequence of Frappe role names without truncation."""
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        items = [str(r).strip() for r in raw if isinstance(r, str) and r.strip()]
+    elif isinstance(raw, str):
+        items = [p.strip() for p in raw.split(",") if p.strip()]
+    else:
+        items = []
+    return list(dict.fromkeys(r for r in items if r != "(+)"))
 
 
 def _parse_explicit_dict_transitions(raw_trans: Any) -> list[WorkflowTransitionRule]:
@@ -1085,17 +1233,19 @@ def _parse_explicit_dict_transitions(raw_trans: Any) -> list[WorkflowTransitionR
             continue
         cond = str(tr.get("condition", "") or "").strip()
         pf, pop, pv = _parse_workflow_condition(cond)
+        allowed_list = _normalize_role_list(tr.get("allowed"))
         rules.append(
             WorkflowTransitionRule(
                 state=str(tr.get("state", "") or ""),
                 action=str(tr.get("action", "") or ""),
                 next_state=str(tr.get("next_state", "") or ""),
-                allowed_role=str(tr.get("allowed", "") or ""),
+                allowed_role=", ".join(allowed_list),
                 condition=cond,
                 machine_checkable=pf is not None,
                 parsed_field=pf,
                 parsed_op=pop,
                 parsed_value=pv,
+                allowed_roles=allowed_list,
             )
         )
     return rules
@@ -1107,8 +1257,8 @@ def _synthesize_approval_transitions(
     approved_state: str,
     template_edges: list[tuple[str, str, str]],
 ) -> list[WorkflowTransitionRule]:
-    direct = [str(r) for r in (item.get("direct") or []) if isinstance(r, str)]
-    approvers = [str(r) for r in (item.get("approvers") or []) if isinstance(r, str)]
+    direct = _normalize_role_list(item.get("direct"))
+    approvers = _normalize_role_list(item.get("approvers"))
     roles_all = list(dict.fromkeys([*direct, *approvers]))
     role_summary = ", ".join(roles_all[:3]) + (" (+)" if len(roles_all) > 3 else "")
 
@@ -1127,6 +1277,7 @@ def _synthesize_approval_transitions(
                 next_state=dst_s,
                 allowed_role=role_summary,
                 condition="",
+                allowed_roles=list(roles_all),
             )
         )
     for ext in item.get("extra_transitions") or []:
@@ -1135,18 +1286,15 @@ def _synthesize_approval_transitions(
         src_s, action, dst_s, roles_raw = ext[:4]
         if not (isinstance(src_s, str) and isinstance(action, str) and isinstance(dst_s, str)):
             continue
-        ext_roles = (
-            ", ".join(str(r) for r in roles_raw if r)
-            if isinstance(roles_raw, (list, tuple))
-            else str(roles_raw or "")
-        )
+        ext_list = _normalize_role_list(roles_raw)
         rules.append(
             WorkflowTransitionRule(
                 state=src_s,
                 action=action,
                 next_state=dst_s,
-                allowed_role=ext_roles,
+                allowed_role=", ".join(ext_list),
                 condition="",
+                allowed_roles=ext_list,
             )
         )
     return rules
@@ -1173,6 +1321,8 @@ def _collect_simple_env(tree: ast.Module) -> dict[str, Any]:
 def _ast_eval_permissive(node: ast.AST, env: dict[str, Any]) -> Any:
     if isinstance(node, ast.Constant):
         return node.value
+    if isinstance(node, ast.Lambda):
+        return "<lambda>"
     if isinstance(node, ast.Name):
         return env.get(node.id)
     if isinstance(node, ast.List):
@@ -1315,6 +1465,19 @@ def _resolve_mapper_dict(
     if isinstance(map_arg, ast.Name):
         return mapper_vars.get(map_arg.id, {})
     return {}
+
+
+def _ast_dict_has_non_null_condition(node: ast.AST | None) -> bool:
+    """Return True when a mapper dict AST sets a non-None `condition` callable or expr."""
+    if not isinstance(node, ast.Dict):
+        return False
+    for k, v in zip(node.keys, node.values, strict=True):
+        if _literal_str(k) == "condition":
+            if not (isinstance(v, ast.Constant) and v.value is None):
+                return True
+        elif isinstance(v, ast.Dict) and _ast_dict_has_non_null_condition(v):
+            return True
+    return False
 
 
 def _inspect_mapper_dict(

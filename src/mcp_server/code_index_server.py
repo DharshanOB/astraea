@@ -1109,6 +1109,31 @@ def extract_business_flows(
             "whitelisted_apis": [asdict(a) for a in bf.whitelisted_apis[:25]],
             "scheduler_jobs": [asdict(j) for j in bf.scheduler_jobs[:15]],
             "client_flows": [asdict(c) for c in bf.client_flows[:25]],
+            "rbac_summary": bf.rbac_model.to_summary_dict() if bf.rbac_model else {},
+            "unused_functions": [asdict(u) for u in bf.unused_functions[:80]],
+            "erp_processes": [asdict(p) for p in bf.erp_processes],
+            "erp_process_routes": [
+                {
+                    "process_code": r.process_code,
+                    "title": r.title,
+                    "status": r.status,
+                    "node_count": len(r.nodes),
+                    "edge_count": len(r.edges),
+                    "path_count": len(r.paths),
+                    "paths": [
+                        {
+                            "name": vp.name,
+                            "step_count": vp.step_count,
+                            "is_default": vp.is_default,
+                            "kind": vp.kind,
+                            "description": vp.description,
+                        }
+                        for vp in r.paths
+                    ],
+                }
+                for r in getattr(bf, "erp_process_routes", ()) or ()
+            ],
+            "functional_breakages": [asdict(b) for b in bf.functional_breakages[:100]],
             "markdown": bf.to_full_markdown(),
         }
     )

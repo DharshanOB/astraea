@@ -218,6 +218,94 @@ class FrappeBlueprintRenderer:
             if dormant_mmd:
                 lines.extend(["```mermaid", dormant_mmd, "```", ""])
 
+    def render_erp_processes_section(self, lines: list[str]) -> None:
+        """Append End-to-End ERP Process Coverage matrix covering all 11 standard ERP flows."""
+        processes = getattr(self.report, "erp_processes", ()) or ()
+        if not processes:
+            return
+        routes_by_code = {
+            r.process_code: r
+            for r in (getattr(self.report, "erp_process_routes", ()) or ())
+        }
+        status_labels = {
+            "customized": "Customized",
+            "dependency_only": "Dependency Only",
+            "absent": "Absent",
+        }
+        lines.extend(
+            [
+                "### 1B. End-to-End ERP Process Coverage",
+                "",
+                "| Code | Process | Status | Key DocTypes | Discovered Paths & Rules |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for p in processes:
+            dts = [
+                *p.custom_doctypes,
+                *(d for d in p.active_doctypes if d not in p.custom_doctypes),
+            ]
+            dt_str = ", ".join(f"`{d}`" for d in dts[:5]) or "-"
+            wf_str = ", ".join(p.workflows[:2])
+            route = routes_by_code.get(p.code)
+            meta_parts: list[str] = []
+            if route and route.paths:
+                top_names = ", ".join(vp.name for vp in route.paths[:3])
+                meta_parts.append(f"{len(route.paths)} paths ({top_names})")
+            if p.custom_rule_count:
+                meta_parts.append(f"{p.custom_rule_count} rules")
+            if wf_str:
+                meta_parts.append(wf_str)
+            meta_str = " · ".join(meta_parts) or "-"
+            st_lbl = status_labels.get(p.status, p.status)
+            lines.append(
+                f"| `{p.code}` | {p.name} | {st_lbl} | {dt_str} | {meta_str} |"
+            )
+        lines.append("")
+
+    def render_functional_breakages_section(self, lines: list[str]) -> None:
+        """Append static functional breakage, deadlock, and mismatch findings (Section 1C)."""
+        breakages = list(getattr(self.report, "functional_breakages", ()) or ())
+        lines.extend(["### 1C. Detected Functional Breakages", ""])
+        if not breakages:
+            lines.extend(
+                [
+                    "No static hook, JS->API, field-lineage, workflow/RBAC, or dormant-reference "
+                    "breakages detected.",
+                    "",
+                ]
+            )
+            return
+        hi_c = sum(1 for b in breakages if b.severity == "HIGH")
+        med_c = sum(1 for b in breakages if b.severity == "MEDIUM")
+        low_c = sum(1 for b in breakages if b.severity == "LOW")
+        lines.extend(
+            [
+                f"- **Summary:** **{len(breakages)}** total "
+                f"(**{hi_c}** HIGH, **{med_c}** MEDIUM, **{low_c}** LOW)",
+                "",
+                "| Severity | Rule | Category | Process | DocType | Detail & Fix | Evidence |",
+                "| :--- | :--- | :--- | :---: | :--- | :--- | :--- |",
+            ]
+        )
+        for b in breakages[:80]:
+            ev = (
+                self.md_file_link(
+                    f"{b.file_path}:{b.line}" if b.line > 1 else b.file_path,
+                    f"{b.file_path}:{b.line}" if b.line > 1 else b.file_path,
+                )
+                if b.file_path
+                else (b.evidence or "-")
+            )
+            proc = f"`{b.process_code}`" if b.process_code else "-"
+            dt = f"`{b.doctype}`" if b.doctype else "-"
+            detail = f"{b.summary} *Fix:* {b.remediation}" if b.remediation else b.summary
+            lines.append(
+                f"| **{b.severity}** | `{b.code}` | {b.category} | {proc} | {dt} | "
+                f"{detail.replace('|', '/')} | {ev} |"
+            )
+        lines.append("")
+
     def render_filtered_cycles(self, lines: list[str]) -> None:
         """Append meaningful domain cycles while filtering metadata/UI cycles."""
         real_cycles = [
@@ -367,6 +455,143 @@ class FrappeBlueprintRenderer:
                 else:
                     mmd_lines.append(f"    {s0} --> {s1}")
             lines.extend(["```mermaid", "\n".join(mmd_lines), "```", ""])
+
+    def render_rbac_section(self, lines: list[str]) -> None:
+        """Append User Role Level, workflow authority, permlevels, and branch guard tables."""
+        rbac = getattr(self.report, "rbac_model", None)
+        if rbac is None or not (rbac.roles or rbac.workflows or rbac.guards):
+            return
+
+        lines.extend(["### 7B. User Role Level, Approvals & Branch Security", ""])
+        roles = sorted(
+            rbac.roles.values(),
+            key=lambda r: (
+                0 if r.is_custom_role else 1,
+                -(r.can_approve_count * 3 + r.can_write_count),
+                r.role.lower(),
+            ),
+        )
+        if roles:
+            lines.extend(
+                [
+                    "| Job Role | Category | Absorbs / Companion | Branch Scope | "
+                    "Write Docs | Approver Docs |",
+                    "| :--- | :--- | :--- | :--- | ---: | ---: |",
+                ]
+            )
+            for rs in roles[:30]:
+                ext = []
+                if rs.absorbed_roles:
+                    ext.append(f"absorbs: {', '.join(rs.absorbed_roles[:3])}")
+                if rs.companion_roles:
+                    ext.append(f"+ {', '.join(rs.companion_roles)}")
+                ext_s = "; ".join(ext) or "-"
+                scope_s = (
+                    "All Branches"
+                    if rs.branch_scope == "all_branches"
+                    else (
+                        "Own Branch (writes)"
+                        if rs.branch_scope == "own_branch_write"
+                        else "Global"
+                    )
+                )
+                lines.append(
+                    f"| `{rs.role}` | {rs.category} | {ext_s} | {scope_s} | "
+                    f"{rs.can_write_count} | {rs.can_approve_count} |"
+                )
+            lines.append("")
+
+        if rbac.workflows:
+            lines.extend(
+                [
+                    "#### Workflow Approval Authority by DocType",
+                    "",
+                    "| DocType | Workflow | Requesters (Draft) | Direct Approvers | Approvers |",
+                    "| :--- | :--- | :--- | :--- | :--- |",
+                ]
+            )
+            for dt_name, wf in sorted(rbac.workflows.items()):
+                req_s = ", ".join(f"`{r}`" for r in wf.requesters) or "-"
+                dir_s = ", ".join(f"`{r}`" for r in wf.direct_approvers) or "-"
+                app_s = ", ".join(f"`{r}`" for r in wf.approvers) or "-"
+                lines.append(f"| `{dt_name}` | {wf.workflow_name} | {req_s} | {dir_s} | {app_s} |")
+            lines.append("")
+
+        if rbac.field_permlevels:
+            lines.extend(
+                [
+                    "#### Field `permlevel > 0` Access Restrictions",
+                    "",
+                    "| DocType | Level | Restricted Fields | Can Read | Can Edit |",
+                    "| :--- | ---: | :--- | :--- | :--- |",
+                ]
+            )
+            for dt_name, groups in sorted(rbac.field_permlevels.items())[:25]:
+                for grp in groups:
+                    f_s = ", ".join(f"`{fn}`" for fn, _ in grp.fields[:6])
+                    if len(grp.fields) > 6:
+                        f_s += f" *(+{len(grp.fields) - 6} more)*"
+                    r_s = ", ".join(grp.read_roles[:4]) or "-"
+                    w_s = ", ".join(grp.write_roles[:4]) or "-"
+                    lines.append(f"| `{dt_name}` | L{grp.permlevel} | {f_s} | {r_s} | {w_s} |")
+            lines.append("")
+
+        if rbac.guards:
+            lines.append("#### Runtime Role & Branch Security Guards")
+            lines.append("")
+            for g in rbac.guards[:25]:
+                loc = self.md_file_link(f"{g.file_path}:{g.line}", f"{g.file_path}:{g.line}")
+                lines.append(f"- **`[{g.kind}]`** {g.plain_summary} ({loc})")
+            lines.append("")
+
+    def render_unused_functions_section(self, lines: list[str]) -> None:
+        """Render unused / dead functions, unreferenced APIs, and test-only helpers."""
+        unused = list(getattr(self.report, "unused_functions", ()) or ())
+        if not unused:
+            return
+        cat_labels = {
+            "dead_function": "Dead Function",
+            "dead_private": "Dead Private Helper",
+            "dead_js": "Dead JS/TS Function",
+            "unreferenced_api": "Unreferenced API",
+            "test_only": "Test-Only (Unused at Runtime)",
+        }
+        dead_cnt = sum(
+            1 for u in unused if u.category in ("dead_function", "dead_private", "dead_js")
+        )
+        api_cnt = sum(1 for u in unused if u.category == "unreferenced_api")
+        test_cnt = sum(1 for u in unused if u.category == "test_only")
+        hook_comment_cnt = sum(1 for u in unused if u.commented_hook)
+        lines.extend(
+            [
+                "### 7C. Unused & Dead Functions (Static Call & Hook Audit)",
+                "",
+                f"- **Summary:** **{dead_cnt}** dead internal functions/helpers | "
+                f"**{api_cnt}** unreferenced `@whitelist`/route endpoints | "
+                f"**{test_cnt}** test-only functions | "
+                f"**{hook_comment_cnt}** commented-out `hooks.py` handlers",
+                "",
+                "| Function | Category | Language | Span | Location | Reason |",
+                "| :--- | :--- | :--- | :---: | :--- | :--- |",
+            ]
+        )
+        for u in unused[:80]:
+            lbl = cat_labels.get(u.category, u.category)
+            if u.commented_hook:
+                lbl += " (Commented Hook)"
+            loc = self.md_file_link(f"{u.file_path}:{u.line}", f"{u.file_path}:{u.line}")
+            fn_name = f"`{u.container}.{u.symbol}`" if u.container else f"`{u.symbol}`"
+            reason = u.reason.replace("|", "\\|")
+            lines.append(
+                f"| {fn_name} | {lbl} | {u.language} | {u.line_span}L | {loc} | {reason} |"
+            )
+        if len(unused) > 80:
+            lines.append("")
+            lines.append(
+                f"*(Showing first 80 of {len(unused)} unused/dead functions; "
+                "inspect the full searchable list in the interactive HTML Studio.)*"
+            )
+        lines.append("")
 
     def render_source_verification_index(self, lines: list[str]) -> None:
         """Append categorized clickable source file index at the end of the report."""

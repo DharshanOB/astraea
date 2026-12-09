@@ -325,3 +325,153 @@ def test_pr_scoping_and_skills_integration(tmp_path: Path, monkeypatch: pytest.M
     outside_dir.mkdir()
     with pytest.raises(ValueError, match="outside ASTRAEA_ALLOWED_ROOTS"):
         audit_permissions(str(head), skills_dirs=[str(outside_dir)])
+
+
+def test_scan_unused_functions_precision_and_false_positive_guards(tmp_path: Path) -> None:
+    from indexer.dead_code_analyzer import scan_unused_functions
+    from indexer.frappe_deps import resolve_frappe_dependencies
+
+    repo = tmp_path / "app_repo"
+    pkg = repo / "demo_app"
+    (pkg / "utils").mkdir(parents=True)
+    (pkg / "public" / "js").mkdir(parents=True)
+    (pkg / "tests").mkdir(parents=True)
+
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "hooks.py").write_text(
+        """
+app_name = "demo_app"
+before_tests = "demo_app.install.before_tests"
+doc_events = {
+    "Sales Order": {
+        # "on_submit": "demo_app.utils.ops.commented_hook_fn",
+        "validate": "demo_app.utils.ops.active_hook_fn",
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg / "install.py").write_text(
+        "def before_tests():\n    setup_seed_once()\n    return 1\n\n"
+        "def setup_seed_once():\n    return 2\n",
+        encoding="utf-8",
+    )
+    (pkg / "utils" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "utils" / "ops.py").write_text(
+        """
+import frappe
+from external_framework import BaseExternalDashboard
+
+class CustomDash(BaseExternalDashboard):
+    def _get_conditions(self):
+        return []
+
+def active_hook_fn(doc, method=None):
+    return _internal_runner(doc)
+
+def _internal_runner(doc):
+    return build_tuple_sources()
+
+def _private_dead():
+    x = 1
+    return x + 2
+
+def commented_hook_fn(doc, method=None):
+    doc.flag = True
+
+def build_tuple_sources():
+    return SOURCES
+
+SOURCES = (source_finder,)
+RULES = {"key": lambda: build_via_lambda()}
+
+def source_finder():
+    return 10
+
+def build_via_lambda():
+    return 20
+
+def only_tested_fn():
+    return 30
+
+@frappe.whitelist()
+def live_rpc():
+    return {"ok": True}
+
+@frappe.whitelist()
+def orphan_rpc():
+    return {"unused": True}
+""",
+        encoding="utf-8",
+    )
+    (pkg / "utils" / "alias_src.py").write_text(
+        "def shared_worker(x):\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "utils" / "alias_dead.py").write_text(
+        "def shared_worker(x):\n    return x + 2\n",
+        encoding="utf-8",
+    )
+    (pkg / "utils" / "caller.py").write_text(
+        "from demo_app.utils.alias_src import shared_worker as _sw\n\n"
+        "def entry(n):\n"
+        "    return _sw(n)\n",
+        encoding="utf-8",
+    )
+    (pkg / "utils" / "caller2.py").write_text(
+        "from demo_app.utils.caller import entry\n\n"
+        "def main():\n"
+        "    return entry(1)\n",
+        encoding="utf-8",
+    )
+    (pkg / "public" / "js" / "form.js").write_text(
+        """
+function same_file_helper(v) {
+    return String(v || "").trim();
+}
+function dead_client_helper(v) {
+    return String(v || "");
+}
+frappe.ui.form.on("Sales Order", {
+    refresh(frm) {
+        console.log(same_file_helper("x"));
+        frappe.call({ method: "demo_app.utils.ops.live_rpc" });
+    }
+});
+""",
+        encoding="utf-8",
+    )
+    (pkg / "tests" / "test_ops.py").write_text(
+        "from demo_app.utils.ops import only_tested_fn\n\n"
+        "def test_it():\n"
+        "    assert only_tested_fn() == 30\n",
+        encoding="utf-8",
+    )
+
+    dep_idx = resolve_frappe_dependencies(repo, fetch_deps=False)
+    findings = scan_unused_functions(repo, dep_index=dep_idx)
+    by_sym_file = {(f.file_path, f.symbol): f for f in findings}
+    syms = {f.symbol for f in findings}
+
+    # False-positive guards must NOT be flagged
+    assert "before_tests" not in syms
+    assert "setup_seed_once" not in syms
+    assert "active_hook_fn" not in syms
+    assert "_internal_runner" not in syms
+    assert "_get_conditions" not in syms  # external subclass private override
+    assert "source_finder" not in syms  # module tuple Load ref
+    assert "build_via_lambda" not in syms  # module lambda Load ref
+    assert "same_file_helper" not in syms  # JS helper called inside same file
+    assert "live_rpc" not in syms  # @whitelist called in JS
+    assert "main" not in syms  # standard CLI/entrypoint name
+    assert ("demo_app/utils/alias_src.py", "shared_worker") not in by_sym_file
+
+    # Genuine unused/dead items MUST be detected with exact classifications
+    assert ("demo_app/utils/alias_dead.py", "shared_worker") in by_sym_file
+    assert by_sym_file[("demo_app/utils/ops.py", "_private_dead")].category == "dead_private"
+    hook_dead = by_sym_file[("demo_app/utils/ops.py", "commented_hook_fn")]
+    assert hook_dead.category == "dead_function"
+    assert hook_dead.commented_hook is True
+    assert by_sym_file[("demo_app/utils/ops.py", "only_tested_fn")].category == "test_only"
+    assert by_sym_file[("demo_app/utils/ops.py", "orphan_rpc")].category == "unreferenced_api"
+    assert by_sym_file[("demo_app/public/js/form.js", "dead_client_helper")].category == "dead_js"

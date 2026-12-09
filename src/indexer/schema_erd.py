@@ -717,6 +717,7 @@ def _collect_frappe_schema(
                     and not f.is_custom_field
                     and not f.reqd
                     and not f.unique
+                    and f.fieldtype not in {"Table", "Table MultiSelect"}
                     and not (is_fk and target in active_names)
                 ):
                     continue

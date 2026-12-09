@@ -51,6 +51,47 @@ class FieldMovement:
     file_path: str = ""
     line: int = 1
     transform_hint: str = ""
+    origin_app: str = ""
+    is_custom_app: bool = True
+
+
+def build_child_owner_map(
+    dep_index: DependencyAppIndex,
+    *,
+    dormant_names: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Infer parent<->child ownership across all Table/Table MultiSelect fields."""
+    parents_by_child: dict[str, list[str]] = {}
+    parent_to_children: dict[str, list[str]] = {}
+
+    for p_name, p_meta in sorted(dep_index.doctypes.items()):
+        if p_meta.istable or p_name in dormant_names or not p_meta.child_tables:
+            continue
+        seen_c: list[str] = []
+        for c_name in p_meta.child_tables.values():
+            if c_name and c_name != p_name and c_name not in seen_c:
+                seen_c.append(c_name)
+                parents_by_child.setdefault(c_name, [])
+                if p_name not in parents_by_child[c_name]:
+                    parents_by_child[c_name].append(p_name)
+        if seen_c:
+            parent_to_children[p_name] = seen_c
+
+    child_to_parent: dict[str, str] = {}
+    for c_name, owners in parents_by_child.items():
+        if len(owners) == 1:
+            child_to_parent[c_name] = owners[0]
+            continue
+        # Disambiguate standard named sub-tables like `Quotation Item` -> `Quotation`
+        c_low = c_name.lower()
+        prefix_hits = [
+            p for p in owners if c_low.startswith(f"{p.lower()} ") or c_low.startswith(p.lower())
+        ]
+        if len(prefix_hits) == 1:
+            child_to_parent[c_name] = prefix_hits[0]
+        elif prefix_hits:
+            child_to_parent[c_name] = max(prefix_hits, key=len)
+    return child_to_parent, parent_to_children
 
 
 @dataclass(slots=True)
@@ -112,34 +153,44 @@ class FieldLineageExtractor:
         dep_index: DependencyAppIndex,
         custom_app_names: list[str],
         touched_doctypes: set[str],
+        standard_transitions: list[dict[str, Any]] | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.dep_index = dep_index
         self.custom_app_names = custom_app_names
         self.touched_doctypes = set(touched_doctypes)
+        self.standard_transitions = list(standard_transitions or ())
         self.app_roots: dict[str, Path] = {a.name: Path(a.root) for a in dep_index.apps}
+        self._current_origin_app = custom_app_names[0] if custom_app_names else ""
+        self._current_is_custom = True
         self._field_lookup: dict[tuple[str, str], DocTypeFieldMeta] = {}
         for dt_name, meta in dep_index.doctypes.items():
             for fld in meta.fields:
                 self._field_lookup[(dt_name, fld.fieldname)] = fld
 
     def extract(self) -> FieldLineageBundle:
-        """Run all 4 extraction channels and return deduplicated lineage data."""
+        """Run all 4 extraction channels plus targeted dependency mappers."""
         hooks_overview = build_hooks_overview(self.dep_index, self.custom_app_names)
         movements: list[FieldMovement] = []
         overrides: list[FieldPropertyOverride] = []
 
         self._extract_json_fetch_movements(movements)
         self._extract_python_field_movements(movements)
+        self._extract_dependency_python_movements(movements)
         self._extract_js_movements_and_overrides(movements, overrides)
         self._collect_property_setters_and_dynamic_overrides(overrides)
 
-        # Include any DocTypes discovered as movement endpoints
+        # Include any DocTypes (and parent owners of child DocTypes) discovered in movements
+        child_to_parent, parent_to_children = build_child_owner_map(self.dep_index)
         for mv in movements:
-            if mv.source_doctype:
-                self.touched_doctypes.add(mv.source_doctype)
-            if mv.target_doctype:
-                self.touched_doctypes.add(mv.target_doctype)
+            for dt in (mv.source_doctype, mv.target_doctype):
+                if dt:
+                    self.touched_doctypes.add(dt)
+                    if dt in child_to_parent:
+                        self.touched_doctypes.add(child_to_parent[dt])
+        for dt_name in list(self.touched_doctypes):
+            for child_dt in parent_to_children.get(dt_name, []):
+                self.touched_doctypes.add(child_dt)
 
         specs = self._collect_field_specs()
         return FieldLineageBundle(
@@ -158,12 +209,18 @@ class FieldLineageExtractor:
         return meta.fieldtype
 
     def _extract_json_fetch_movements(self, out: list[FieldMovement]) -> None:
+        child_to_parent, _ = build_child_owner_map(self.dep_index)
         for dt_name, meta in sorted(self.dep_index.doctypes.items()):
             is_custom_dt = meta.app in self.custom_app_names
+            in_scope = (
+                is_custom_dt
+                or dt_name in self.touched_doctypes
+                or child_to_parent.get(dt_name, "") in self.touched_doctypes
+            )
             for fld in meta.fields:
                 if not fld.fetch_from or "." not in fld.fetch_from:
                     continue
-                if not is_custom_dt and not fld.is_custom_field:
+                if not in_scope and not fld.is_custom_field:
                     continue
                 link_field, remote_field = [p.strip() for p in fld.fetch_from.split(".", 1)]
                 if not (link_field and remote_field):
@@ -178,7 +235,7 @@ class FieldLineageExtractor:
                         else "Custom Field JSON"
                     )
                     if fld.is_custom_field
-                    else "DocType JSON"
+                    else f"{meta.app or 'Standard'} DocType JSON"
                 )
                 out.append(
                     FieldMovement(
@@ -193,6 +250,12 @@ class FieldLineageExtractor:
                         file_path=fld.source_file or meta.json_path,
                         line=1,
                         transform_hint="fetch_if_empty" if fld.fetch_if_empty else "",
+                        origin_app=(
+                            self.custom_app_names[0]
+                            if (fld.is_custom_field and self.custom_app_names)
+                            else meta.app
+                        ),
+                        is_custom_app=is_custom_dt or fld.is_custom_field,
                     )
                 )
 
@@ -271,6 +334,8 @@ class FieldLineageExtractor:
     def _extract_python_field_movements(self, out: list[FieldMovement]) -> None:
         sym_map, file_cls_map, helper_cls_to_dt = self._build_python_trigger_map()
         for app_name in self.custom_app_names:
+            self._current_origin_app = app_name
+            self._current_is_custom = True
             app_root = self.app_roots.get(app_name)
             if app_root is None:
                 continue
@@ -1223,6 +1288,79 @@ class FieldLineageExtractor:
             return var_types[expr.id]
         return ""
 
+    def _extract_dependency_python_movements(self, out: list[FieldMovement]) -> None:
+        """Scan targeted dependency Mapper/API Python files referenced by required_apps."""
+        if not self.standard_transitions:
+            return
+        seen_files: set[tuple[str, str]] = set()
+        dep_targets: list[tuple[str, str]] = []
+        for tr in self.standard_transitions:
+            if tr.get("is_custom_app"):
+                continue
+            app_name = str(tr.get("app") or "").strip()
+            src_raw = str(tr.get("source") or "").rsplit(":", 1)[0].strip()
+            kind = str(tr.get("kind") or "")
+            if not app_name or app_name in self.custom_app_names or not src_raw.endswith(".py"):
+                continue
+            if _is_test_path(src_raw) or "/setup/" in f"/{src_raw}":
+                continue
+            if kind not in ("Mapper", "HookTrigger", "WhitelistedAPI", "HandBuilt"):
+                continue
+            key = (app_name, src_raw)
+            if key not in seen_files:
+                seen_files.add(key)
+                dep_targets.append((app_name, src_raw))
+
+        dep_targets.sort(key=lambda item: (0 if "doctype/" in item[1] else 1, item[0], item[1]))
+        for app_name, rel_src in dep_targets[:60]:
+            app_root = self.app_roots.get(app_name)
+            if app_root is None:
+                continue
+            py_path = app_root / rel_src
+            if not py_path.is_file():
+                continue
+            tree = _parse_py(py_path)
+            if tree is None:
+                continue
+            evaluator = FrappeStaticEvaluator(app_root=app_root, app_name=app_name)
+            mod_consts = evaluator.evaluate_module(tree)
+            mod_funcs = {
+                n.name: n
+                for n in tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            self._current_origin_app = app_name
+            self._current_is_custom = False
+            dt_guess = _guess_doctype_from_class(py_path.stem.replace("_", ""), self.dep_index)
+            rel_label = f"{app_name}/{rel_src}"
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    trig = f"{app_name}:{node.name}"
+                    self._trace_python_function(
+                        node,
+                        rel=rel_label,
+                        owner_dt=dt_guess,
+                        trigger=trig,
+                        mod_funcs=mod_funcs,
+                        mod_consts=mod_consts,
+                        out=out,
+                    )
+                elif isinstance(node, ast.ClassDef):
+                    cls_dt = _guess_doctype_from_class(node.name, self.dep_index) or dt_guess
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            self._trace_python_function(
+                                item,
+                                rel=rel_label,
+                                owner_dt=cls_dt,
+                                trigger=f"{app_name}:{node.name}.{item.name}",
+                                mod_funcs=mod_funcs,
+                                mod_consts=mod_consts,
+                                out=out,
+                            )
+        self._current_origin_app = self.custom_app_names[0] if self.custom_app_names else ""
+        self._current_is_custom = True
+
     def _add_move(
         self,
         out: list[FieldMovement],
@@ -1250,6 +1388,8 @@ class FieldLineageExtractor:
                 target_fieldtype=self._field_type_label(dst_dt, tf),
                 file_path=rel,
                 line=line,
+                origin_app=self._current_origin_app,
+                is_custom_app=self._current_is_custom,
             )
         )
 
@@ -1284,6 +1424,8 @@ class FieldLineageExtractor:
         )
 
         for app_name in self.custom_app_names:
+            self._current_origin_app = app_name
+            self._current_is_custom = True
             app_root = self.app_roots.get(app_name)
             if app_root is None:
                 continue
@@ -1462,7 +1604,7 @@ def build_hooks_overview(
     dep_index: DependencyAppIndex,
     custom_app_names: list[str],
 ) -> dict[str, Any]:
-    """Summarize all custom app `hooks.py` bindings into a structured overview dict."""
+    """Summarize custom + required-app `hooks.py` bindings into a structured overview dict."""
     overview: dict[str, Any] = {
         "hooks_files": [],
         "override_doctype_class": {},
@@ -1475,7 +1617,21 @@ def build_hooks_overview(
         "permission_query_conditions": {},
         "has_permission": {},
         "fixtures": [],
+        "required_apps_hooks": {},
     }
+    for app in dep_index.apps:
+        if app.name in custom_app_names:
+            continue
+        hb_dep = dep_index.hooks_by_app.get(app.name)
+        if hb_dep is None:
+            continue
+        overview["required_apps_hooks"][app.name] = {
+            "hooks_file": hb_dep.hooks_file,
+            "doc_events": dict(hb_dep.doc_events),
+            "override_doctype_class": dict(hb_dep.override_doctype_class),
+            "extend_doctype_class": dict(hb_dep.extend_doctype_class),
+            "override_whitelisted_methods": dict(hb_dep.override_whitelisted_methods),
+        }
     for app_name in custom_app_names:
         hb: HookBindings | None = dep_index.hooks_by_app.get(app_name)
         if hb is None:

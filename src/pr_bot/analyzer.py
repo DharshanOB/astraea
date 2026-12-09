@@ -318,6 +318,7 @@ class PRReviewReport(BaseModel):
     workflow_state_mermaids: dict[str, str] = Field(default_factory=dict)
     business_flow_full_md: str = Field(default="", exclude=True)
     business_flow_html: str = Field(default="", exclude=True)
+    business_flow_swimlane_svg: str = Field(default="", exclude=True)
     business_flow_prompt_summary: str = Field(default="", exclude=True)
     active_skills: list[str] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
@@ -462,6 +463,7 @@ class RepoReviewReport(BaseModel):
     workflow_state_mermaids: dict[str, str] = Field(default_factory=dict)
     business_flow_full_md: str = Field(default="", exclude=True)
     business_flow_html: str = Field(default="", exclude=True)
+    business_flow_swimlane_svg: str = Field(default="", exclude=True)
     business_flow_prompt_summary: str = Field(default="", exclude=True)
     active_skills: list[str] = Field(default_factory=list)
     delta_summary: dict[str, Any] = Field(default_factory=dict)
@@ -1749,7 +1751,13 @@ def analyze_pr_directories(
     bf_wf_mermaids = bf_report.to_workflow_state_mermaids()
     bf_full_md = bf_report.to_full_markdown()
     bf_html = bf_report.to_interactive_html()
+    bf_swim_svg = bf_report.to_swimlane_svg()
     bf_prompt_summary = bf_report.to_prompt_summary(focus_files=list(changed_hunks.keys()))
+    _merge_functional_breakage_findings(
+        findings,
+        bf_report,
+        changed_files=set(changed_hunks.keys()),
+    )
 
     return PRReviewReport(
         base_ref=base_ref,
@@ -1779,6 +1787,7 @@ def analyze_pr_directories(
         workflow_state_mermaids=bf_wf_mermaids,
         business_flow_full_md=bf_full_md,
         business_flow_html=bf_html,
+        business_flow_swimlane_svg=bf_swim_svg,
         business_flow_prompt_summary=bf_prompt_summary,
         active_skills=list(skill_sel.skills_used),
         findings=findings,
@@ -1788,6 +1797,48 @@ def analyze_pr_directories(
         repo_root_hint=str(head_dir),
         skills_dirs_config=resolved_skill_dirs,
     )
+
+
+def _merge_functional_breakage_findings(
+    findings: list[ReviewFinding],
+    bf_report: BusinessFlowReport,
+    *,
+    changed_files: set[str] | None = None,
+) -> None:
+    """Append deduplicated HIGH/MEDIUM static functional breakages to ReviewFindings."""
+    hook_dups = frozenset({"BROKEN_HOOK_PATH", "HOOK_SIGNATURE_MISMATCH", "OVERRIDE_MISSING_SUPER"})
+    existing_keys = {(f.category, f.file_path, f.line, f.symbol_name) for f in findings}
+    fallback_file = next(iter(bf_report.hooks_overview.get("hooks_files") or ()), "hooks.py")
+    if bf_report.rbac_model and bf_report.rbac_model.custom_matrix_files:
+        rbac_fallback = bf_report.rbac_model.custom_matrix_files[0]
+    else:
+        rbac_fallback = str(fallback_file)
+
+    for b in bf_report.functional_breakages:
+        if b.severity not in ("HIGH", "MEDIUM") or b.code in hook_dups:
+            continue
+        if changed_files is not None and b.file_path and b.file_path not in changed_files:
+            continue
+        fpath = b.file_path or (
+            rbac_fallback if b.category == "Workflow & RBAC" else str(fallback_file)
+        )
+        sym = b.symbol or b.doctype or b.code
+        line_no = max(1, int(b.line or 1))
+        key = (b.code, fpath, line_no, sym)
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        fix_hint = f" Fix: {b.remediation}" if b.remediation else ""
+        findings.append(
+            ReviewFinding(
+                severity=b.severity,
+                category=b.code,
+                file_path=fpath,
+                line=line_no,
+                symbol_name=sym,
+                message=f"[{b.category}] {b.summary}{fix_hint}",
+            )
+        )
 
 
 def resolve_merge_base(repo: Path, base_ref: str, head_ref: str) -> str:
@@ -2254,7 +2305,9 @@ def analyze_repository(
     bf_wf_mermaids = bf_report.to_workflow_state_mermaids()
     bf_full_md = bf_report.to_full_markdown()
     bf_html = bf_report.to_interactive_html()
+    bf_swim_svg = bf_report.to_swimlane_svg()
     bf_prompt_summary = bf_report.to_prompt_summary()
+    _merge_functional_breakage_findings(findings, bf_report)
 
     return RepoReviewReport(
         repo_path=str(root),
@@ -2286,6 +2339,7 @@ def analyze_repository(
         workflow_state_mermaids=bf_wf_mermaids,
         business_flow_full_md=bf_full_md,
         business_flow_html=bf_html,
+        business_flow_swimlane_svg=bf_swim_svg,
         business_flow_prompt_summary=bf_prompt_summary,
         active_skills=list(skill_sel.skills_used),
         delta_summary=delta_summary,

@@ -10,11 +10,16 @@ from pathlib import Path
 from typing import Any
 
 from indexer.asset_filter import is_minified_or_built_asset
+from indexer.breakage_auditor import FunctionalBreakage, audit_functional_breakages
+from indexer.dead_code_analyzer import UnusedFunctionFinding, scan_unused_functions
+from indexer.erp_process_routes import ERPProcessRouteGraph, build_erp_process_routes
+from indexer.erp_processes import ERPProcessCoverage, classify_erp_processes
 from indexer.field_lineage import (
     DocTypeFieldSpec,
     FieldLineageExtractor,
     FieldMovement,
     FieldPropertyOverride,
+    build_child_owner_map,
     render_field_flow_mermaid,
 )
 from indexer.frappe_deps import (
@@ -33,10 +38,12 @@ from indexer.frappe_state_audit import (
 from indexer.frappe_static_eval import is_runtime_flow_source
 from indexer.permission_auditor import _is_test_path
 from indexer.process_mining import (
+    FLOW_METADATA_NOISE,
     NEW_SENTINEL,
     ProcessGraph,
     WorkflowSpec,
 )
+from indexer.rbac_model import RBACModel, extract_rbac_model
 from indexer.schema_erd import SchemaGraph, extract_schema_graph
 
 _MAX_FLOW_FILE_BYTES = 512 * 1024
@@ -116,6 +123,10 @@ _JS_BUTTON_RE = re.compile(
 )
 _JS_FRM_CALL_RE = re.compile(
     r"""frm\.call\(\s*(?:\{\s*method\s*:\s*)?['"]([A-Za-z0-9_.]+)['"]""",
+)
+_JS_FRM_CALL_OBJ_RE = re.compile(
+    r"""frm\.call\(\s*\{[^}]*?\bmethod\s*:\s*['"]([A-Za-z0-9_.]+)['"]""",
+    re.DOTALL,
 )
 _JS_FRAPPE_CALL_RE = re.compile(
     r"""frappe\.call\(\s*\{[^}]*?\bmethod\s*:\s*['"]([A-Za-z0-9_.]+)['"]""",
@@ -283,6 +294,11 @@ class LogicRule:
     line: int
     target_doctype: str = ""
     condition: str = ""
+    field_name: str = ""
+    ignore_permissions: bool = False
+    ignore_mandatory: bool = False
+    assigned_fields: tuple[str, ...] = ()
+    event_name: str = ""
 
 
 @dataclass(slots=True)
@@ -310,6 +326,7 @@ class ClientTriggerFlow:
     custom_buttons: list[str] = field(default_factory=list)
     server_calls: list[str] = field(default_factory=list)
     routes: list[str] = field(default_factory=list)
+    server_call_lines: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -328,6 +345,7 @@ class DocTypeFlowProfile:
     hook_events: dict[str, list[FunctionLogicProfile]] = field(default_factory=dict)
     client_triggers: list[ClientTriggerFlow] = field(default_factory=list)
     permission_hooks: list[str] = field(default_factory=list)
+    dependency_hooks: list[str] = field(default_factory=list)
 
     def all_rules(self) -> list[LogicRule]:
         """Collect deduplicated rules across controller methods and doc_event hooks."""
@@ -370,6 +388,14 @@ class BusinessFlowReport:
     dormant_doctypes: list[DormantDocTypeInfo] = field(default_factory=list)
     custom_status_lifecycles: list[CustomStatusLifecycle] = field(default_factory=list)
     cascade_flows: list[CascadeFlowDiagram] = field(default_factory=list)
+    original_transitions: list[dict[str, Any]] = field(default_factory=list)
+    child_owner_map: dict[str, str] = field(default_factory=dict)
+    parent_children_map: dict[str, list[str]] = field(default_factory=dict)
+    rbac_model: RBACModel | None = None
+    unused_functions: list[UnusedFunctionFinding] = field(default_factory=list)
+    erp_processes: list[ERPProcessCoverage] = field(default_factory=list)
+    erp_process_routes: list[ERPProcessRouteGraph] = field(default_factory=list)
+    functional_breakages: list[FunctionalBreakage] = field(default_factory=list)
 
     def to_field_flow_mermaid(self, *, max_edges: int = 40) -> str:
         """Render the Field-Level Data Movement Mermaid (`flowchart LR`) diagram."""
@@ -380,6 +406,33 @@ class BusinessFlowReport:
         from indexer.business_flow_html import render_business_flow_html
 
         return render_business_flow_html(self)
+
+    def to_swimlane_boards(self) -> list[Any]:
+        """Synthesize clean, plain-English horizontal swimlane flowchart boards."""
+        from indexer.swimlane_flow import build_swimlane_boards
+
+        return build_swimlane_boards(self)
+
+    def to_swimlane_svg(
+        self,
+        board_index: int = 0,
+        *,
+        theme: str = "light",
+        technical_labels: bool = False,
+        compact: bool = False,
+    ) -> str:
+        """Render a standalone vector SVG swimlane flowchart for ``board_index``."""
+        from indexer.swimlane_svg import render_swimlane_svg
+
+        boards = self.to_swimlane_boards()
+        if not boards or board_index < 0 or board_index >= len(boards):
+            return ""
+        return render_swimlane_svg(
+            boards[board_index],
+            theme=theme,
+            technical_labels=technical_labels,
+            compact=compact,
+        )
 
     def to_workflow_state_mermaids(self) -> dict[str, str]:
         """Render one Mermaid ``stateDiagram-v2`` per active workflow."""
@@ -557,6 +610,39 @@ class BusinessFlowReport:
             "dormant_doctype_count": len(self.dormant_doctypes),
             "status_lifecycle_count": len(self.custom_status_lifecycles),
             "cascade_flow_count": len(self.cascade_flows),
+            "rbac_role_count": len(self.rbac_model.roles) if self.rbac_model else 0,
+            "rbac_guard_count": len(self.rbac_model.guards) if self.rbac_model else 0,
+            "rbac_permlevel_group_count": (
+                sum(len(v) for v in self.rbac_model.field_permlevels.values())
+                if self.rbac_model
+                else 0
+            ),
+            "unused_function_count": len(self.unused_functions),
+            "dead_function_count": sum(
+                1
+                for u in self.unused_functions
+                if u.category in ("dead_function", "dead_private", "dead_js")
+            ),
+            "unreferenced_api_count": sum(
+                1 for u in self.unused_functions if u.category == "unreferenced_api"
+            ),
+            "test_only_function_count": sum(
+                1 for u in self.unused_functions if u.category == "test_only"
+            ),
+            "erp_process_count": sum(
+                1 for p in self.erp_processes if p.status == "customized"
+            ),
+            "erp_process_route_count": len(self.erp_process_routes),
+            "active_erp_processes": [
+                p.code for p in self.erp_processes if p.status == "customized"
+            ],
+            "functional_breakage_count": len(self.functional_breakages),
+            "high_breakage_count": sum(
+                1 for b in self.functional_breakages if b.severity == "HIGH"
+            ),
+            "medium_breakage_count": sum(
+                1 for b in self.functional_breakages if b.severity == "MEDIUM"
+            ),
         }
 
     def to_full_markdown(self) -> str:
@@ -587,17 +673,44 @@ class BusinessFlowReport:
                 f"- **Field-Level Movements:** {summary['field_movement_count']} | "
                 f"**Field Property Overrides:** {summary['field_override_count']} | "
                 f"**Indexed Field Specs:** {summary['field_spec_count']} | "
-                f"**Dormant / Retired DocTypes:** {summary['dormant_doctype_count']}",
+                f"**Dormant / Retired DocTypes:** {summary['dormant_doctype_count']} | "
+                f"**Dead / Unused Functions:** {summary['dead_function_count']} dead "
+                f"({summary['unreferenced_api_count']} unref APIs, "
+                f"{summary['test_only_function_count']} test-only)",
                 "",
             ]
         )
         renderer.render_verification_callout(lines)
 
         bf_mermaid = self.to_business_flowchart_mermaid()
-        if bf_mermaid or (self.schema_graph and self.schema_graph.entities):
+        swim_boards = self.to_swimlane_boards()
+        if bf_mermaid or swim_boards or (self.schema_graph and self.schema_graph.entities):
             lines.extend(["## 1. End-to-End Business Process Flow & Document Flowchart", ""])
+            if swim_boards:
+                lines.extend(
+                    [
+                        "### Executive Swimlane Flowcharts (Plain-English Team Handoffs)",
+                        "",
+                    ]
+                )
+                for sb in swim_boards:
+                    sb_mmd = sb.to_mermaid()
+                    if sb_mmd:
+                        lines.extend(
+                            [
+                                f"#### {sb.title}",
+                                f"*{sb.subtitle}*",
+                                "",
+                                "```mermaid",
+                                sb_mmd,
+                                "```",
+                                "",
+                            ]
+                        )
             if bf_mermaid:
                 lines.extend(["```mermaid", bf_mermaid, "```", ""])
+            renderer.render_erp_processes_section(lines)
+            renderer.render_functional_breakages_section(lines)
             renderer.render_filtered_cycles(lines)
             renderer.render_erd_subsections(lines)
 
@@ -807,6 +920,8 @@ class BusinessFlowReport:
                     lines.append(f"  - `[{r.kind}]` {r.summary} (`{r.file_path}:{r.line}`)")
             lines.append("")
 
+        renderer.render_rbac_section(lines)
+        renderer.render_unused_functions_section(lines)
         renderer.render_source_verification_index(lines)
         return "\n".join(lines).strip() + "\n"
 
@@ -923,6 +1038,44 @@ class BusinessFlowReport:
                     + (ep.docstring or "; ".join(r.summary for r in ep.rules[:3]) or "handler")
                 )
 
+        if self.unused_functions:
+            dead_only = [
+                u
+                for u in self.unused_functions
+                if u.category in ("dead_function", "dead_private", "dead_js")
+            ]
+            unref_apis = [u for u in self.unused_functions if u.category == "unreferenced_api"]
+            if dead_only or unref_apis:
+                parts.append("### Unused or Dead Functions")
+                for u in [*dead_only[:12], *unref_apis[:8]]:
+                    hook_note = " [commented in hooks.py]" if u.commented_hook else ""
+                    parts.append(
+                        f"- `[{u.category}]` `{u.symbol}` ({u.file_path}:{u.line}, "
+                        f"{u.line_span}L){hook_note}: {u.reason}"
+                    )
+
+        if self.erp_processes:
+            active_erp = [p for p in self.erp_processes if p.status == "customized"]
+            if active_erp:
+                parts.append("### End-to-End ERP Processes")
+                for p in active_erp:
+                    dts = ", ".join(p.custom_doctypes[:3] or p.active_doctypes[:4])
+                    parts.append(
+                        f"- `{p.code}` ({p.name}): {p.custom_rule_count} rules, "
+                        f"DocTypes [{dts}]"
+                    )
+
+        if self.functional_breakages:
+            hi_med = [b for b in self.functional_breakages if b.severity in ("HIGH", "MEDIUM")]
+            if hi_med:
+                parts.append("### Detected Functional Breakages")
+                for b in hi_med[:15]:
+                    loc_s = f"{b.file_path}:{b.line}" if b.file_path else b.evidence
+                    parts.append(
+                        f"- `[{b.severity} {b.code}]` ({b.doctype or 'App'}): {b.summary} "
+                        f"({loc_s})"
+                    )
+
         text = "\n".join(parts)
         if len(text) <= max_chars:
             return text
@@ -1021,6 +1174,7 @@ class _ModuleASTCache:
             helper_calls=helper_calls,
             seen_funcs=seen_funcs,
             depth=0,
+            event_name=event_or_kind,
         )
         return FunctionLogicProfile(
             symbol=symbol,
@@ -1046,14 +1200,22 @@ class _ModuleASTCache:
         helper_calls: list[str],
         seen_funcs: set[str],
         depth: int,
+        event_name: str = "",
+        initial_admin_user: bool = False,
     ) -> None:
         doc_vars: dict[str, str] = {}
+        var_assigned: dict[str, set[str]] = {}
+        var_ignore_perms: set[str] = set()
+        var_ignore_mand: set[str] = set()
+        self_ignore_after_submit = False
+        admin_user_active = initial_admin_user
         cond_stack: list[str] = []
 
         def _current_cond() -> str:
             return " and ".join(c for c in cond_stack if c)[:160]
 
         def _visit_stmt(stmt: ast.stmt) -> None:
+            nonlocal self_ignore_after_submit, admin_user_active
             if isinstance(stmt, ast.If):
                 test_str = _safe_unparse(stmt.test, 100)
                 if _is_settings_early_return(stmt):
@@ -1066,15 +1228,18 @@ class _ModuleASTCache:
                             condition=test_str,
                         )
                     )
+                saved_admin = admin_user_active
                 cond_stack.append(test_str)
                 for s in stmt.body:
                     _visit_stmt(s)
                 cond_stack.pop()
                 if stmt.orelse:
+                    admin_user_active = saved_admin
                     cond_stack.append(f"not ({test_str})")
                     for s in stmt.orelse:
                         _visit_stmt(s)
                     cond_stack.pop()
+                admin_user_active = saved_admin
                 return
 
             if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
@@ -1111,13 +1276,23 @@ class _ModuleASTCache:
                 if isinstance(stmt.value, ast.Call):
                     created_dt = _doc_creation_from_call(stmt.value)
                     if created_dt:
+                        init_keys = _extract_call_dict_keys(stmt.value)
                         for t in stmt.targets:
                             if isinstance(t, ast.Name):
                                 doc_vars[t.id] = created_dt
+                                var_assigned.setdefault(t.id, set()).update(init_keys)
                 for t in stmt.targets:
                     if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
+                        if t.value.id in doc_vars and not t.attr.startswith("_"):
+                            var_assigned.setdefault(t.value.id, set()).add(t.attr)
                         if t.value.id in ("self", "doc") and (
-                            t.attr == "status" or t.attr.startswith("custom_")
+                            t.attr == "status"
+                            or t.attr.startswith("custom_")
+                            or (
+                                event_name == "on_update_after_submit"
+                                and t.attr != "flags"
+                                and not t.attr.startswith("_")
+                            )
                         ):
                             val_s = _safe_unparse(stmt.value, 60)
                             rules.append(
@@ -1127,8 +1302,27 @@ class _ModuleASTCache:
                                     file_path=rel_path,
                                     line=stmt.lineno,
                                     condition=_current_cond(),
+                                    field_name=t.attr,
+                                    ignore_mandatory=self_ignore_after_submit,
+                                    event_name=event_name,
                                 )
                             )
+                    elif (
+                        isinstance(t, ast.Attribute)
+                        and isinstance(t.value, ast.Attribute)
+                        and t.value.attr == "flags"
+                        and isinstance(t.value.value, ast.Name)
+                    ):
+                        root_nm = t.value.value.id
+                        if t.attr == "ignore_permissions":
+                            var_ignore_perms.add(root_nm)
+                        elif t.attr == "ignore_mandatory":
+                            var_ignore_mand.add(root_nm)
+                        elif (
+                            t.attr == "ignore_validate_update_after_submit"
+                            and root_nm in ("self", "doc")
+                        ):
+                            self_ignore_after_submit = True
 
             # Inspect call expressions in statement (shallow order before deeper helper walk)
             called_helpers: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
@@ -1171,31 +1365,78 @@ class _ModuleASTCache:
                                 condition=_current_cond(),
                             )
                         )
+                elif dotted in ("frappe.set_user", "set_user") and sub.args:
+                    u_val = _unwrap_str_expr(sub.args[0])
+                    admin_user_active = u_val == "Administrator"
                 elif short in ("insert", "save", "submit", "cancel") and isinstance(
                     sub.func, ast.Attribute
                 ):
                     recv = _dotted_name(sub.func.value)
                     target_dt = doc_vars.get(recv, "")
+                    inline_keys: set[str] = set()
+                    if not target_dt and isinstance(sub.func.value, ast.Call):
+                        target_dt = _doc_creation_from_call(sub.func.value)
+                        inline_keys = _extract_call_dict_keys(sub.func.value)
                     if target_dt or (recv in ("doc", "self") and short in ("submit", "cancel")):
+                        kw_ig_perm = _call_has_truthy_kw(sub, "ignore_permissions")
+                        kw_ig_mand = _call_has_truthy_kw(sub, "ignore_mandatory")
+                        if recv in doc_vars and short in ("insert", "save"):
+                            # In Document.insert/save, ignore flags persist on doc.flags
+                            if kw_ig_perm:
+                                var_ignore_perms.add(recv)
+                            if kw_ig_mand:
+                                var_ignore_mand.add(recv)
+                        ig_perm = admin_user_active or (recv in var_ignore_perms) or kw_ig_perm
+                        ig_mand = (recv in var_ignore_mand) or kw_ig_mand
+                        assigned_all = tuple(
+                            sorted(var_assigned.get(recv, set()) | inline_keys)
+                        )
+                        summary_tgt = target_dt or recv
+                        summary_recv = recv or target_dt
                         rules.append(
                             LogicRule(
                                 kind="doc_action",
-                                summary=f"Calls `{recv}.{short}()` on `{target_dt or recv}`",
+                                summary=f"Calls `{summary_recv}.{short}()` on `{summary_tgt}`",
                                 file_path=rel_path,
                                 line=sub.lineno,
                                 target_doctype=target_dt,
                                 condition=_current_cond(),
+                                ignore_permissions=ig_perm,
+                                ignore_mandatory=ig_mand,
+                                assigned_fields=assigned_all,
+                                event_name=event_name,
                             )
                         )
                 elif dotted == "frappe.db.set_value" or short == "db_set":
                     target_dt = ""
-                    field_s = ""
+                    literal_fields: list[str] = []
                     if dotted == "frappe.db.set_value" and len(sub.args) >= 3:
-                        target_dt = _unwrap_str_expr(sub.args[0]).strip("'\"")
-                        field_s = _unwrap_str_expr(sub.args[2]).strip("'\"")
+                        if isinstance(sub.args[0], ast.Constant) and isinstance(
+                            sub.args[0].value, str
+                        ):
+                            target_dt = sub.args[0].value.strip()
+                        fld_arg = sub.args[2]
+                        if isinstance(fld_arg, ast.Constant) and isinstance(
+                            fld_arg.value, str
+                        ):
+                            cand = fld_arg.value.strip()
+                            if cand.isidentifier():
+                                literal_fields.append(cand)
+                        elif isinstance(fld_arg, ast.Dict):
+                            for dk in fld_arg.keys:
+                                if isinstance(dk, ast.Constant) and isinstance(dk.value, str):
+                                    cand = dk.value.strip()
+                                    if cand.isidentifier():
+                                        literal_fields.append(cand)
                     elif short == "db_set" and sub.args:
-                        field_s = _unwrap_str_expr(sub.args[0]).strip("'\"")
-                    if field_s:
+                        fld_arg = sub.args[0]
+                        if isinstance(fld_arg, ast.Constant) and isinstance(
+                            fld_arg.value, str
+                        ):
+                            cand = fld_arg.value.strip()
+                            if cand.isidentifier():
+                                literal_fields.append(cand)
+                    for field_s in literal_fields:
                         rules.append(
                             LogicRule(
                                 kind="field_mutation",
@@ -1205,6 +1446,8 @@ class _ModuleASTCache:
                                 line=sub.lineno,
                                 target_doctype=target_dt,
                                 condition=_current_cond(),
+                                field_name=field_s,
+                                event_name=event_name,
                             )
                         )
                 elif dotted == "frappe.enqueue":
@@ -1255,6 +1498,8 @@ class _ModuleASTCache:
                     helper_calls=helper_calls,
                     seen_funcs=seen_funcs,
                     depth=depth + 1,
+                    event_name=event_name,
+                    initial_admin_user=admin_user_active,
                 )
 
         for top_stmt in fn_node.body:
@@ -1294,6 +1539,40 @@ def _doc_creation_from_call(call: ast.Call) -> str:
                 if dt:
                     return dt
     return ""
+
+
+def _extract_call_dict_keys(call: ast.Call) -> set[str]:
+    keys: set[str] = set()
+    if call.args and isinstance(call.args[0], ast.Dict):
+        for k in call.args[0].keys:
+            if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value != "doctype":
+                keys.add(k.value)
+    for kw in call.keywords:
+        if kw.arg and isinstance(kw.value, ast.Dict):
+            for k in kw.value.keys:
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and k.value != "doctype"
+                ):
+                    keys.add(k.value)
+    return keys
+
+
+def _call_has_truthy_kw(call: ast.Call, kw_name: str) -> bool:
+    for kw in call.keywords:
+        if kw.arg == kw_name:
+            if isinstance(kw.value, ast.Constant):
+                return bool(kw.value.value)
+            return True
+    return False
+
+
+def _strip_js_comments_keep_lines(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        return "\n" * m.group(0).count("\n")
+
+    return re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", _repl, text)
 
 
 def _extract_balanced_braces(text: str, open_idx: int) -> str:
@@ -1371,14 +1650,19 @@ def _extract_client_triggers(
                 continue
 
             form_matches = list(_FORM_ON_RE.finditer(text))
-            buttons = sorted(set(_JS_BUTTON_RE.findall(text)))
-            calls = sorted(
-                set(_JS_FRM_CALL_RE.findall(text)) | set(_JS_FRAPPE_CALL_RE.findall(text))
-            )
+            cleaned_js = _strip_js_comments_keep_lines(text)
+            buttons = sorted(set(_JS_BUTTON_RE.findall(cleaned_js)))
+            call_lines: dict[str, int] = {}
+            for regex in (_JS_FRM_CALL_RE, _JS_FRM_CALL_OBJ_RE, _JS_FRAPPE_CALL_RE):
+                for cm in regex.finditer(cleaned_js):
+                    method_s = cm.group(1).strip()
+                    if method_s and method_s not in call_lines:
+                        call_lines[method_s] = cleaned_js[: cm.start()].count("\n") + 1
+            calls = sorted(call_lines.keys())
             routes = sorted(
                 {
                     ", ".join(p.strip(" '\"") for p in r.split(",")[:2])
-                    for r in _JS_ROUTE_RE.findall(text)
+                    for r in _JS_ROUTE_RE.findall(cleaned_js)
                 }
             )
 
@@ -1410,6 +1694,7 @@ def _extract_client_triggers(
                             custom_buttons=buttons,
                             server_calls=calls,
                             routes=routes,
+                            server_call_lines=call_lines,
                         )
                     )
             else:
@@ -1433,6 +1718,7 @@ def _extract_client_triggers(
                             custom_buttons=buttons,
                             server_calls=calls,
                             routes=routes,
+                            server_call_lines=call_lines,
                         )
                     )
     return flows
@@ -1679,32 +1965,100 @@ def extract_business_flow(
                         )
                     )
 
-    lineage = FieldLineageExtractor(
-        repo_root=root,
-        dep_index=dep_index,
-        custom_app_names=custom_app_names,
-        touched_doctypes=touched_doctypes,
-    ).extract()
-
     raw_transitions: list[dict[str, Any]] = []
     if process_graph is not None:
         raw_transitions = list(
-            process_graph.to_summary_dict(max_transitions=400).get("transitions") or []
+            process_graph.to_summary_dict(max_transitions=900).get("transitions") or []
         )
-    filtered_transitions = [
+
+    custom_transitions = [
         tr
         for tr in raw_transitions
         if tr.get("is_custom_app")
         and str(tr.get("from") or "").strip().lower() not in (NEW_SENTINEL, "?", "")
+        and str(tr.get("from") or "").strip() not in FLOW_METADATA_NOISE
+        and str(tr.get("to") or "").strip() not in FLOW_METADATA_NOISE
+        and str(tr.get("from") or "").strip() != str(tr.get("to") or "").strip()
         and is_runtime_flow_source(str(tr.get("source") or ""))
     ]
-    if not filtered_transitions:
-        filtered_transitions = [
+    original_transitions = [
+        tr
+        for tr in raw_transitions
+        if not tr.get("is_custom_app")
+        and str(tr.get("kind") or "")
+        in ("Mapper", "HookTrigger", "WhitelistedAPI", "HandBuilt", "Workflow")
+        and str(tr.get("from") or "").strip().lower() not in (NEW_SENTINEL, "?", "")
+        and str(tr.get("to") or "").strip().lower() not in (NEW_SENTINEL, "?", "")
+        and str(tr.get("from") or "").strip() not in FLOW_METADATA_NOISE
+        and str(tr.get("to") or "").strip() not in FLOW_METADATA_NOISE
+        and is_runtime_flow_source(str(tr.get("source") or ""))
+    ]
+    if not custom_transitions:
+        custom_transitions = [
             tr
             for tr in raw_transitions
             if str(tr.get("from") or "").strip().lower() not in (NEW_SENTINEL, "?", "")
             and is_runtime_flow_source(str(tr.get("source") or ""))
         ]
+
+    # Include core DocTypes participating in required_apps business cycles alongside custom ones
+    _cycle_member_dts: set[str] = set()
+    if process_graph is not None:
+        for cyc in process_graph.cycles:
+            if not cyc.is_emergent:
+                _cycle_member_dts.update(cyc.member_nodes)
+    for tr in original_transitions:
+        src_n = str(tr.get("from") or "").strip()
+        dst_n = str(tr.get("to") or "").strip()
+        app_n = str(tr.get("app") or "").strip()
+        if app_n in ("erpnext", "india_compliance", "helpdesk") or (
+            src_n in touched_doctypes or dst_n in touched_doctypes
+        ):
+            is_core_link = (
+                tr.get("kind") == "Mapper"
+                or src_n in _cycle_member_dts
+                or dst_n in _cycle_member_dts
+            )
+            if is_core_link:
+                if src_n in dep_index.doctypes:
+                    touched_doctypes.add(src_n)
+                if dst_n in dep_index.doctypes:
+                    touched_doctypes.add(dst_n)
+
+    child_owner_map, parent_children_map = build_child_owner_map(dep_index)
+    # Materialize DocTypeFlowProfile for newly added required_apps DocTypes too
+    for dt_name in sorted(touched_doctypes):
+        if dt_name in doctype_flows:
+            continue
+        meta = dep_index.doctypes.get(dt_name)
+        if meta is None or meta.istable:
+            continue
+        dep_hook_notes = _collect_dep_hooks_for_doctype(
+            dep_index, custom_app_names, dt_name
+        )
+        doctype_flows[dt_name] = DocTypeFlowProfile(
+            doctype=dt_name,
+            app=meta.app,
+            module=meta.module or _domain_lane(dt_name),
+            is_custom_doctype=False,
+            is_submittable=bool(meta.is_submittable),
+            is_single=bool(meta.issingle),
+            workflow=workflows_by_dt.get(dt_name),
+            dependency_hooks=dep_hook_notes,
+        )
+    for dt_name, dt_prof in doctype_flows.items():
+        if not dt_prof.dependency_hooks:
+            dt_prof.dependency_hooks = _collect_dep_hooks_for_doctype(
+                dep_index, custom_app_names, dt_name
+            )
+
+    lineage = FieldLineageExtractor(
+        repo_root=root,
+        dep_index=dep_index,
+        custom_app_names=custom_app_names,
+        touched_doctypes=touched_doctypes,
+        standard_transitions=original_transitions,
+    ).extract()
 
     proc_summary = process_graph.to_summary_dict(max_transitions=120) if process_graph else {}
     report = BusinessFlowReport(
@@ -1717,7 +2071,10 @@ def extract_business_flow(
         scheduler_jobs=scheduler_jobs,
         install_migrate_hooks=install_migrate_hooks,
         client_flows=client_flows,
-        custom_transitions=filtered_transitions[:160],
+        custom_transitions=custom_transitions[:160],
+        original_transitions=original_transitions[:240],
+        child_owner_map=child_owner_map,
+        parent_children_map=parent_children_map,
         cycles=list(proc_summary.get("cycles") or []),
         field_movements=lineage.field_movements,
         field_overrides=lineage.field_overrides,
@@ -1733,7 +2090,57 @@ def extract_business_flow(
         report.cascade_flows = state_audit.extract_cascade_flows()
     except Exception:
         pass
+    try:
+        report.rbac_model = extract_rbac_model(
+            root,
+            dep_index=dep_index,
+            process_graph=process_graph,
+            field_specs=report.doctype_field_specs,
+        )
+    except Exception:
+        report.rbac_model = None
+    try:
+        report.unused_functions = scan_unused_functions(root, dep_index=dep_index)
+    except Exception:
+        report.unused_functions = []
+    report.erp_processes = classify_erp_processes(report)
+    try:
+        report.erp_process_routes = build_erp_process_routes(
+            report, process_graph=process_graph, dep_index=dep_index
+        )
+    except Exception:
+        report.erp_process_routes = []
+    try:
+        report.functional_breakages = audit_functional_breakages(
+            report, dep_index=dep_index, process_graph=process_graph
+        )
+    except Exception:
+        report.functional_breakages = []
     return report
+
+
+def _collect_dep_hooks_for_doctype(
+    dep_index: DependencyAppIndex,
+    custom_app_names: list[str],
+    dt_name: str,
+) -> list[str]:
+    notes: list[str] = []
+    for app in dep_index.apps:
+        if app.name in custom_app_names:
+            continue
+        hb = dep_index.hooks_by_app.get(app.name)
+        if hb is None:
+            continue
+        if dt_name in hb.doc_events:
+            evs = ", ".join(sorted(hb.doc_events[dt_name].keys()))
+            notes.append(f"[{app.name}] doc_events: {evs}")
+        if dt_name in hb.override_doctype_class:
+            notes.append(
+                f"[{app.name}] override: {hb.override_doctype_class[dt_name].rsplit('.', 1)[-1]}"
+            )
+        for ext in hb.extend_doctype_class.get(dt_name, ()):
+            notes.append(f"[{app.name}] extend: {ext.rsplit('.', 1)[-1]}")
+    return notes
 
 
 def _wildcard_applies_to_doctype(
@@ -1918,8 +2325,13 @@ def _extract_non_frappe_flow(repo_root: Path) -> BusinessFlowReport:
                 )
                 if route_lbl or prof.rules:
                     entrypoints.append(prof)
+    try:
+        unused = scan_unused_functions(repo_root)
+    except Exception:
+        unused = []
     return BusinessFlowReport(
         is_frappe=False,
         app_names=[repo_root.name],
         service_entrypoints=entrypoints[:80],
+        unused_functions=unused,
     )

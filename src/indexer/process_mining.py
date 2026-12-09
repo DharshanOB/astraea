@@ -10,6 +10,35 @@ from typing import Any
 
 NEW_SENTINEL = "__new__"
 
+FLOW_METADATA_NOISE: frozenset[str] = frozenset(
+    {
+        "DocType",
+        "Custom Field",
+        "Property Setter",
+        "Workflow",
+        "Workflow State",
+        "Has Role",
+        "Desktop Layout",
+        "Sidebar",
+        "Workspace",
+        "Dashboard",
+        "Dashboard Chart",
+        "Dashboard Chart Link",
+        "Number Card",
+        "Number Card Link",
+        "List View Settings",
+        "Print Format",
+        "Print Settings",
+        "Letter Head",
+        "Auto Repeat",
+        "File",
+        "Version",
+        "Error Log",
+        "Activity Log",
+        "Comment",
+    }
+)
+
 PAYMENT_REF_TARGETS: dict[str, frozenset[str]] = {
     "Payment Entry Reference": frozenset(
         {
@@ -247,6 +276,12 @@ class WorkflowTransitionRule:
     parsed_field: str | None = None
     parsed_op: str | None = None
     parsed_value: Any = None
+    allowed_roles: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.allowed_roles and self.allowed_role:
+            parts = [p.strip() for p in self.allowed_role.split(",") if p.strip()]
+            self.allowed_roles = [p for p in parts if p != "(+)"]
 
 
 @dataclass
@@ -257,6 +292,11 @@ class WorkflowSpec:
     doctype: str
     states: list[str] = field(default_factory=list)
     transitions: list[WorkflowTransitionRule] = field(default_factory=list)
+    requesters: list[str] = field(default_factory=list)
+    direct_approvers: list[str] = field(default_factory=list)
+    approvers: list[str] = field(default_factory=list)
+    state_docstatus: dict[str, int] = field(default_factory=dict)
+    state_update_fields: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -591,12 +631,25 @@ class ProcessGraph:
 
     def to_summary_dict(self, *, max_transitions: int = 80) -> dict[str, Any]:
         """Produce a compact JSON-serializable summary for reports and MCP responses."""
+        kind_rank = {
+            "Mapper": 0,
+            "HookTrigger": 1,
+            "WhitelistedAPI": 2,
+            "HandBuilt": 3,
+            "Workflow": 4,
+            "Rework": 5,
+            "Dashboard": 6,
+            "Return": 7,
+            "Amend": 8,
+            "Manual": 9,
+        }
         ordered = sorted(
             self.transitions,
             key=lambda t: (
                 not t.is_custom_app,
-                not t.is_dynamic,
-                t.kind == "Manual",
+                t.is_dynamic,
+                t.from_node in (NEW_SENTINEL, "?"),
+                kind_rank.get(t.kind, 6),
                 t.from_node,
                 t.to_node,
                 t.kind,

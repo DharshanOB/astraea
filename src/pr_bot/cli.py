@@ -267,6 +267,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the standalone interactive HTML workflow studio.",
     )
     parser.add_argument(
+        "--out-swimlane-svg",
+        default=None,
+        help="Optional output path for the standalone vector SVG swimlane flowchart.",
+    )
+    parser.add_argument(
         "--out-comments",
         default=None,
         help="Output inline comments JSON (defaults to pr_review_comments.json in pr mode).",
@@ -488,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.out_flow_html:
         flow_html = report.business_flow_html or ""
         Path(args.out_flow_html).write_text(flow_html, encoding="utf-8")
+    if args.out_swimlane_svg:
+        swim_svg = report.business_flow_swimlane_svg or ""
+        Path(args.out_swimlane_svg).write_text(swim_svg, encoding="utf-8")
     comments_out: str | None = (
         args.out_comments
         if args.mode == "repo"

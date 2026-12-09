@@ -134,7 +134,7 @@ class FrappeStaticEvaluator:
         for e in elts:
             if isinstance(e, ast.Starred):
                 seq = self.eval_expr(e.value, env)
-                if isinstance(seq, (list, tuple, set)):
+                if isinstance(seq, (list, tuple, set, frozenset)):
                     out.extend(seq)
             else:
                 out.append(self.eval_expr(e, env))
@@ -332,9 +332,9 @@ class FrappeStaticEvaluator:
                     return isinstance(args[0], dict)
                 if isinstance(tgt, ast.Name) and tgt.id in ("list", "tuple"):
                     return isinstance(args[0], (list, tuple))
-            elif fn in ("list", "tuple", "sorted") and len(args) == 1:
-                if isinstance(args[0], (list, tuple, dict, set)):
-                    if fn == "list":
+            elif fn in ("list", "tuple", "sorted", "set", "frozenset") and len(args) == 1:
+                if isinstance(args[0], (list, tuple, dict, set, frozenset)):
+                    if fn in ("list", "set", "frozenset"):
                         return list(args[0])
                     if fn == "tuple":
                         return tuple(args[0])

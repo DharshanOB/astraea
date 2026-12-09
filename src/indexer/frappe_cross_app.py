@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,58 @@ from indexer.frappe_deps import DependencyAppIndex, HookBindings, SymbolLocation
 from indexer.models import CPGEdgeKind, UnifiedCodeUnit
 from indexer.process_mining import NEW_SENTINEL, ProcessGraph
 from indexer.semantic_cpg import SemanticCPGBuilder
+
+_IGNORED_OVERRIDE_CALLEES: frozenset[str] = frozenset(
+    {
+        "super",
+        "throw",
+        "msgprint",
+        "get",
+        "set",
+        "append",
+        "extend",
+        "update",
+        "format",
+        "join",
+        "split",
+        "strip",
+        "lower",
+        "upper",
+        "len",
+        "int",
+        "float",
+        "str",
+        "bool",
+        "dict",
+        "list",
+        "tuple",
+        "sorted",
+        "any",
+        "all",
+        "enumerate",
+        "zip",
+        "isinstance",
+        "hasattr",
+        "getattr",
+        "setattr",
+        "flt",
+        "cint",
+        "cstr",
+        "getdate",
+        "nowdate",
+        "today",
+        "_",
+        "get_value",
+        "get_all",
+        "get_cached_value",
+        "get_doc",
+        "new_doc",
+        "exists",
+        "items",
+        "values",
+        "keys",
+    }
+)
 
 _CRITICAL_LIFECYCLE_METHODS: frozenset[str] = frozenset(
     {
@@ -22,6 +75,17 @@ _CRITICAL_LIFECYCLE_METHODS: frozenset[str] = frozenset(
         "on_trash",
     }
 )
+
+
+def audit_frappe_hooks_and_overrides(
+    dep_index: DependencyAppIndex,
+) -> list[dict[str, Any]]:
+    """Run hook-path, signature, and missing-super audit without requiring a CPG."""
+    return _audit_and_inject_cross_app_hooks(
+        dep_index=dep_index,
+        unit_index={},
+        cpg=None,
+    )
 
 
 def apply_cross_app_and_process_audit(
@@ -187,7 +251,7 @@ def _audit_and_inject_cross_app_hooks(
     *,
     dep_index: DependencyAppIndex,
     unit_index: dict[tuple[str, str], list[str]],
-    cpg: SemanticCPGBuilder,
+    cpg: SemanticCPGBuilder | None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     resolved_pkgs = set(dep_index.app_names()) | set(dep_index._module_roots.keys())
@@ -361,7 +425,7 @@ def _process_class_override(
     doctype_name: str,
     cls_dotted: str,
     unit_index: dict[tuple[str, str], list[str]],
-    cpg: SemanticCPGBuilder,
+    cpg: SemanticCPGBuilder | None,
     resolved_pkgs: set[str],
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
@@ -386,66 +450,73 @@ def _process_class_override(
     ov_methods = dep_index.resolve_class_methods(cls_dotted)
     base_methods = dep_index.load_controller_methods(doctype_name, include_overrides=False)
     for m_name, ov_loc in ov_methods.items():
-        ov_uri = _ensure_unit_or_virtual_uri(ov_loc, unit_index, cpg)
-        trig_uri = f"frappe://doctype/{doctype_name}::{m_name}"
-        cpg.register_virtual_node(
-            trig_uri,
-            display_name=f"{doctype_name}.{m_name}",
-            kind="DocTypeLifecycle",
-            file_path=ov_loc.rel_path,
-            line_start=ov_loc.line_start,
-        )
-        cpg.add_semantic_edge(
-            trig_uri,
-            ov_uri,
-            CPGEdgeKind.FRAMEWORK_CALLS,
-            line=ov_loc.line_start,
-            metadata={"framework_event": f"{doctype_name}.{m_name}", "hook_kind": hook_kind},
-            evidence=hooks.hooks_file,
-        )
-
         base_loc = base_methods.get(m_name)
-        if base_loc is not None:
-            base_uri = f"frappe://dep/{base_loc.app}/{base_loc.dotted_path}"
+        if cpg is not None:
+            ov_uri = _ensure_unit_or_virtual_uri(ov_loc, unit_index, cpg)
+            trig_uri = f"frappe://doctype/{doctype_name}::{m_name}"
             cpg.register_virtual_node(
-                base_uri,
-                display_name=f"{base_loc.class_name}.{m_name}" if base_loc.class_name else m_name,
-                kind="DependencyMethod",
-                file_path=base_loc.rel_path,
-                line_start=base_loc.line_start,
+                trig_uri,
+                display_name=f"{doctype_name}.{m_name}",
+                kind="DocTypeLifecycle",
+                file_path=ov_loc.rel_path,
+                line_start=ov_loc.line_start,
             )
             cpg.add_semantic_edge(
+                trig_uri,
                 ov_uri,
-                base_uri,
-                CPGEdgeKind.OVERRIDES,
+                CPGEdgeKind.FRAMEWORK_CALLS,
                 line=ov_loc.line_start,
-                metadata={"doctype": doctype_name, "base_app": base_loc.app},
-                evidence=f"{ov_loc.rel_path}:{ov_loc.line_start}",
+                metadata={"framework_event": f"{doctype_name}.{m_name}", "hook_kind": hook_kind},
+                evidence=hooks.hooks_file,
             )
-            if ov_loc.calls_super:
+            if base_loc is not None:
+                base_uri = f"frappe://dep/{base_loc.app}/{base_loc.dotted_path}"
+                cpg.register_virtual_node(
+                    base_uri,
+                    display_name=f"{base_loc.class_name}.{m_name}"
+                    if base_loc.class_name
+                    else m_name,
+                    kind="DependencyMethod",
+                    file_path=base_loc.rel_path,
+                    line_start=base_loc.line_start,
+                )
                 cpg.add_semantic_edge(
                     ov_uri,
                     base_uri,
-                    CPGEdgeKind.CALLS,
+                    CPGEdgeKind.OVERRIDES,
                     line=ov_loc.line_start,
-                    metadata={"via": "super()"},
+                    metadata={"doctype": doctype_name, "base_app": base_loc.app},
                     evidence=f"{ov_loc.rel_path}:{ov_loc.line_start}",
                 )
-            elif m_name in _CRITICAL_LIFECYCLE_METHODS:
-                findings.append(
-                    {
-                        "severity": "MEDIUM",
-                        "category": "OVERRIDE_MISSING_SUPER",
-                        "file_path": ov_loc.rel_path,
-                        "line": ov_loc.line_start,
-                        "symbol_name": f"{ov_loc.class_name}.{m_name}",
-                        "message": (
-                            f"`{hook_kind}` for `{doctype_name}.{m_name}` overrides base method "
-                            f"`{base_loc.dotted_path}` ({base_loc.app}: `{base_loc.rel_path}:"
-                            f"{base_loc.line_start}`) without calling `super().{m_name}()`."
-                        ),
-                    }
-                )
+                if ov_loc.calls_super:
+                    cpg.add_semantic_edge(
+                        ov_uri,
+                        base_uri,
+                        CPGEdgeKind.CALLS,
+                        line=ov_loc.line_start,
+                        metadata={"via": "super()"},
+                        evidence=f"{ov_loc.rel_path}:{ov_loc.line_start}",
+                    )
+        if (
+            base_loc is not None
+            and not ov_loc.calls_super
+            and m_name in _CRITICAL_LIFECYCLE_METHODS
+            and not _is_selective_override_replacement(ov_loc, base_loc)
+        ):
+            findings.append(
+                {
+                    "severity": "MEDIUM",
+                    "category": "OVERRIDE_MISSING_SUPER",
+                    "file_path": ov_loc.rel_path,
+                    "line": ov_loc.line_start,
+                    "symbol_name": f"{ov_loc.class_name}.{m_name}",
+                    "message": (
+                        f"`{hook_kind}` for `{doctype_name}.{m_name}` overrides base method "
+                        f"`{base_loc.dotted_path}` ({base_loc.app}: `{base_loc.rel_path}:"
+                        f"{base_loc.line_start}`) without calling `super().{m_name}()`."
+                    ),
+                }
+            )
     return findings
 
 
@@ -459,7 +530,7 @@ def _validate_callable_hook(
     kind_label: str,
     framework_event: str,
     unit_index: dict[tuple[str, str], list[str]],
-    cpg: SemanticCPGBuilder,
+    cpg: SemanticCPGBuilder | None,
     resolved_pkgs: set[str],
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
@@ -483,23 +554,24 @@ def _validate_callable_hook(
             )
         return findings
 
-    target_uri = _ensure_unit_or_virtual_uri(loc, unit_index, cpg)
-    trig_uri = f"frappe://{framework_event}"
-    cpg.register_virtual_node(
-        trig_uri,
-        display_name=framework_event,
-        kind="FrappeHook",
-        file_path=hooks.hooks_file,
-        line_start=hook_line,
-    )
-    cpg.add_semantic_edge(
-        trig_uri,
-        target_uri,
-        CPGEdgeKind.FRAMEWORK_CALLS,
-        line=hook_line,
-        metadata={"framework_event": framework_event},
-        evidence=hooks.hooks_file,
-    )
+    if cpg is not None:
+        target_uri = _ensure_unit_or_virtual_uri(loc, unit_index, cpg)
+        trig_uri = f"frappe://{framework_event}"
+        cpg.register_virtual_node(
+            trig_uri,
+            display_name=framework_event,
+            kind="FrappeHook",
+            file_path=hooks.hooks_file,
+            line_start=hook_line,
+        )
+        cpg.add_semantic_edge(
+            trig_uri,
+            target_uri,
+            CPGEdgeKind.FRAMEWORK_CALLS,
+            line=hook_line,
+            metadata={"framework_event": framework_event},
+            evidence=hooks.hooks_file,
+        )
 
     if min_params > 0 and not loc.has_varargs:
         non_self = [p for p in loc.signature_params if p not in ("self", "cls")]
@@ -639,3 +711,99 @@ def _ensure_unit_or_virtual_uri(
         line_start=loc.line_start,
     )
     return v_uri
+
+
+def _is_selective_override_replacement(
+    ov_loc: SymbolLocation,
+    base_loc: SymbolLocation,
+) -> bool:
+    """Return True when override replaces selective steps of a standalone base method."""
+    if base_loc.calls_super:
+        return False
+    base_methods = _load_class_method_asts(
+        base_loc.file_path, base_loc.class_name, base_loc.line_start
+    )
+    ov_methods = _load_class_method_asts(
+        ov_loc.file_path, ov_loc.class_name, ov_loc.line_start
+    )
+    base_fn = base_methods.get(base_loc.symbol_name)
+    ov_fn = ov_methods.get(ov_loc.symbol_name)
+    if base_fn is None or ov_fn is None:
+        return False
+    base_calls = _collect_helper_callees(base_fn, class_methods=None, depth=0)
+    if len(base_calls) < 3:
+        return False
+    ov_calls = _collect_helper_callees(ov_fn, class_methods=ov_methods, depth=1)
+    shared = base_calls & ov_calls
+    return len(shared) >= max(2, (len(base_calls) + 1) // 2)
+
+
+def _load_class_method_asts(
+    file_path: str,
+    class_name: str,
+    hint_line: int,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    if not file_path:
+        return {}
+    try:
+        tree = ast.parse(Path(file_path).read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, SyntaxError):
+        return {}
+    target_cls: ast.ClassDef | None = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if class_name and node.name == class_name:
+            target_cls = node
+            break
+        end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+        if node.lineno <= hint_line <= end_ln:
+            target_cls = node
+    if target_cls is None:
+        return {}
+    return {
+        stmt.name: stmt
+        for stmt in target_cls.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _collect_helper_callees(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    class_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] | None,
+    depth: int,
+    seen: set[str] | None = None,
+) -> set[str]:
+    callees: set[str] = set()
+    visited = seen if seen is not None else {fn_node.name}
+    for sub in ast.walk(fn_node):
+        if not isinstance(sub, ast.Call):
+            continue
+        name = ""
+        if isinstance(sub.func, ast.Attribute):
+            name = sub.func.attr
+        elif isinstance(sub.func, ast.Name):
+            name = sub.func.id
+        if not name or name in _IGNORED_OVERRIDE_CALLEES:
+            continue
+        callees.add(name)
+        if (
+            depth > 0
+            and class_methods is not None
+            and isinstance(sub.func, ast.Attribute)
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == "self"
+            and name in class_methods
+            and name not in visited
+        ):
+            visited.add(name)
+            callees.update(
+                _collect_helper_callees(
+                    class_methods[name],
+                    class_methods=class_methods,
+                    depth=depth - 1,
+                    seen=visited,
+                )
+            )
+    return callees

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from indexer.business_flow import extract_business_flow
 from mcp_server.code_index_server import extract_business_flows
 from pr_bot.analyzer import RepoReviewReport, analyze_repository
@@ -977,4 +979,730 @@ class OrderCancelRunner:
     assert "cancel_log.json" in md
     assert "erDiagram" in md
     assert "flowchart TD" in md
+    assert "### Executive Swimlane Flowcharts" in md
+
+    boards = bf.to_swimlane_boards()
+    assert len(boards) >= 3
+    for board in boards:
+        cells = [(n.lane_id, n.col) for n in board.nodes]
+        assert len(cells) == len(set(cells)), f"Duplicate cell on {board.id}"
+        mmd = board.to_mermaid()
+        assert mmd.startswith("flowchart LR")
+        assert "subgraph lane_" in mmd
+
+    svg_default = bf.to_swimlane_svg(0)
+    assert svg_default.startswith("<svg ")
+    assert "#F8FAFC" in svg_default
+
+    svg_navy = bf.to_swimlane_svg(0, theme="navy")
+    assert svg_navy.startswith("<svg ")
+    assert "Sales Process Swimlane Flowchart" in svg_navy
+    assert "#082038" in svg_navy
+    assert ">YES<" in svg_navy
+    assert ">NO<" in svg_navy
+    assert "<polygon " in svg_navy
+
+    svg_light = bf.to_swimlane_svg(0, theme="light", technical_labels=True, compact=True)
+    assert svg_light.startswith("<svg ")
+    assert "#F8FAFC" in svg_light
+    assert "Sales Order" in svg_light
+
+    import re
+
+    html_out = bf.to_interactive_html()
+    assert 'role="tablist"' in html_out
+    assert 'id="tweak-dock"' in html_out
+    assert 'id="lineage-lanes-root"' in html_out
+    assert "cdn.tailwindcss" not in html_out
+    m = re.search(r'<script[^>]*id="astraea-flow-data"[^>]*>(.*?)</script>', html_out, re.S)
+    assert m is not None
+    studio_payload = json.loads(m.group(1))
+    assert len(studio_payload["swimlanes"]) == len(boards)
+    lane_bands = {b["id"]: b for b in studio_payload["swimLanes"]}
+    assert lane_bands
+    for node in studio_payload["nodes"]:
+        lid = node["laneId"]
+        assert lid in lane_bands
+        band = lane_bands[lid]
+        assert band["y"] <= node["y"] < band["y"] + band["h"]
+
+
+def test_required_apps_original_plus_custom_and_folded_sub_doctypes(tmp_path: Path) -> None:
+    """Verify original required_apps + custom overlay and parent+child sub-DocType folding."""
+    from indexer.business_flow_html import build_studio_payload
+    from indexer.frappe_deps import resolve_frappe_dependencies
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    bench = tmp_path / "bench"
+    base_app = bench / "apps" / "base_erp"
+    custom_app = bench / "apps" / "custom_ext"
+
+    for folder in (
+        "base_erp/doctype/quotation",
+        "base_erp/doctype/quotation_item",
+        "base_erp/doctype/sales_order",
+        "base_erp/doctype/sales_order_item",
+    ):
+        (base_app / folder).mkdir(parents=True)
+    (base_app / "base_erp" / "__init__.py").write_text("", encoding="utf-8")
+    (base_app / "base_erp" / "hooks.py").write_text('app_name = "base_erp"\n', encoding="utf-8")
+    (base_app / "base_erp" / "doctype" / "quotation" / "quotation.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Quotation",
+                "module": "Selling",
+                "is_submittable": 1,
+                "fields": [
+                    {"fieldname": "party_name", "fieldtype": "Link", "options": "Customer"},
+                    {"fieldname": "items", "fieldtype": "Table", "options": "Quotation Item"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (base_app / "base_erp" / "doctype" / "quotation_item" / "quotation_item.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Quotation Item",
+                "module": "Selling",
+                "istable": 1,
+                "fields": [{"fieldname": "item_code", "fieldtype": "Link", "options": "Item"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (base_app / "base_erp" / "doctype" / "quotation" / "quotation.py").write_text(
+        """
+from frappe.model.mapper import get_mapped_doc
+
+def make_sales_order(source_name):
+    return get_mapped_doc(
+        "Quotation",
+        source_name,
+        {
+            "Quotation": {
+                "doctype": "Sales Order",
+                "field_map": {"party_name": "customer"},
+                "validation": {"docstatus": ["=", 1]},
+            },
+            "Quotation Item": {
+                "doctype": "Sales Order Item",
+                "field_map": {"item_code": "item_code"},
+            },
+        },
+    )
+""",
+        encoding="utf-8",
+    )
+    (base_app / "base_erp" / "doctype" / "sales_order" / "sales_order.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Sales Order",
+                "module": "Selling",
+                "is_submittable": 1,
+                "fields": [
+                    {"fieldname": "customer", "fieldtype": "Link", "options": "Customer"},
+                    {"fieldname": "items", "fieldtype": "Table", "options": "Sales Order Item"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (base_app / "base_erp" / "doctype" / "sales_order_item" / "sales_order_item.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Sales Order Item",
+                "module": "Selling",
+                "istable": 1,
+                "fields": [{"fieldname": "item_code", "fieldtype": "Link", "options": "Item"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (custom_app / "custom_ext" / "doctype" / "site_survey").mkdir(parents=True)
+    (custom_app / "custom_ext" / "overrides").mkdir(parents=True)
+    (custom_app / "custom_ext" / "__init__.py").write_text("", encoding="utf-8")
+    (custom_app / "custom_ext" / "hooks.py").write_text(
+        """
+app_name = "custom_ext"
+required_apps = ["base_erp"]
+doc_events = {
+    "Quotation": {"validate": "custom_ext.overrides.qt.carry_survey"}
+}
+""",
+        encoding="utf-8",
+    )
+    (custom_app / "custom_ext" / "doctype" / "site_survey" / "site_survey.json").write_text(
+        json.dumps(
+            {
+                "doctype": "DocType",
+                "name": "Site Survey",
+                "module": "Selling",
+                "fields": [
+                    {"fieldname": "survey_note", "fieldtype": "Data", "reqd": 1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (custom_app / "custom_ext" / "overrides" / "qt.py").write_text(
+        """
+import frappe
+
+def carry_survey(doc, method=None):
+    sv = frappe.get_doc("Site Survey", doc.site_survey)
+    so = frappe.new_doc("Sales Order")
+    so.custom_survey_summary = sv.survey_note
+""",
+        encoding="utf-8",
+    )
+
+    dep_idx = resolve_frappe_dependencies(custom_app, bench_path=bench)
+    proc = extract_frappe_process_graph(custom_app, dep_index=dep_idx)
+    bf = extract_business_flow(custom_app, dep_index=dep_idx, process_graph=proc)
+
+    assert "base_erp" in bf.dependency_apps
+    assert any(
+        tr["from"] == "Quotation" and tr["to"] == "Sales Order" and tr["app"] == "base_erp"
+        for tr in bf.original_transitions
+    )
+    assert bf.child_owner_map.get("Quotation Item") == "Quotation"
+    assert bf.child_owner_map.get("Sales Order Item") == "Sales Order"
+
+    moves = {
+        (m.source_doctype, m.source_field, m.target_doctype, m.target_field, m.is_custom_app)
+        for m in bf.field_movements
+    }
+    assert ("Quotation", "party_name", "Sales Order", "customer", False) in moves
+    assert ("Quotation Item", "item_code", "Sales Order Item", "item_code", False) in moves
+    assert ("Site Survey", "survey_note", "Sales Order", "custom_survey_summary", True) in moves
+
+    payload = build_studio_payload(bf)
+    by_id = {n["id"]: n for n in payload["nodes"]}
+    assert "Quotation" in by_id
+    assert "Sales Order" in by_id
+    assert by_id["Quotation"]["laneId"] == "SALES"
+    assert by_id["Sales Order"]["laneId"] == "SALES"
+    assert any(b["id"] == "SALES" for b in payload["swimLanes"])
+    # Child tables live inside their owning parent node instead of floating separately
+    assert "Quotation Item" not in by_id
+    assert "Sales Order Item" not in by_id
+    assert "Quotation Item" in by_id["Quotation"]["subtypes"]
+    assert "Sales Order Item" in by_id["Sales Order"]["subtypes"]
+    assert any(
+        e["src"] == "Quotation"
+        and e["sf"] == "Quotation Item.item_code"
+        and e["dst"] == "Sales Order"
+        and e["tf"] == "Sales Order Item.item_code"
+        and e["layer"] == "Original"
+        for e in payload["edges"]
+    )
+    assert any(
+        e["src"] == "Site Survey" and e["dst"] == "Sales Order" and e["origin"] == "custom"
+        for e in payload["edges"]
+    )
+
+    boards = bf.to_swimlane_boards()
+    assert boards
+    qt_nodes = [n for n in boards[0].nodes if n.doctype == "Quotation"]
+    assert qt_nodes and "Quotation + Item" in qt_nodes[0].sub_doctype
+
+
+def test_cross_module_helper_creation_and_metadata_noise_filtered(tmp_path: Path):
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    app_root = tmp_path / "helper_app"
+    pkg = app_root / "helper_app"
+    (pkg / "api").mkdir(parents=True)
+    (pkg / "custom_methods").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "hooks.py").write_text(
+        """
+app_name = "helper_app"
+doc_events = {
+    "Website RFQ": {"after_insert": "helper_app.api.website.on_rfq"},
+    "Workspace": {"on_update": "helper_app.custom_methods.hd_source.sync_ws"},
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg / "api" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "api" / "website.py").write_text(
+        """
+import frappe
+from helper_app.custom_methods.hd_source import create_ticket_from_quote
+
+@frappe.whitelist(allow_guest=True)
+def submit_quote_request(rfq_name):
+    rfq = frappe.get_doc("Website RFQ", rfq_name)
+    return create_ticket_from_quote(rfq)
+
+def on_rfq(doc, method=None):
+    return create_ticket_from_quote(doc)
+""",
+        encoding="utf-8",
+    )
+    (pkg / "custom_methods" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "custom_methods" / "hd_source.py").write_text(
+        """
+import frappe
+
+def _insert_ticket(subject):
+    tkt = frappe.new_doc("HD Ticket")
+    tkt.subject = subject
+    tkt.insert()
+    return tkt
+
+def create_ticket_from_quote(rfq):
+    return _insert_ticket(rfq.subject)
+
+def sync_ws(doc, method=None):
+    cur = frappe.get_doc("Workspace", doc.name)
+    nxt = frappe.new_doc("Workspace")
+    nxt.title = cur.title
+    chart = frappe.new_doc("Dashboard Chart")
+    return nxt, chart
+""",
+        encoding="utf-8",
+    )
+
+    proc = extract_frappe_process_graph(app_root)
+    assert any(
+        tr.from_node == "Website RFQ" and tr.to_node == "HD Ticket"
+        for tr in proc.transitions
+    )
+
+    bf = extract_business_flow(app_root, process_graph=proc)
+    all_pairs = {
+        (tr["from"], tr["to"])
+        for tr in (bf.custom_transitions + bf.original_transitions)
+    }
+    assert ("Website RFQ", "HD Ticket") in all_pairs
+    assert all(
+        src != dst
+        and src not in {"Workspace", "Dashboard Chart"}
+        and dst not in {"Workspace", "Dashboard Chart"}
+        for src, dst in all_pairs
+    )
+
+
+def _make_full_erplike_bench(tmp_path: Path) -> Path:
+    bench = tmp_path / "bench"
+    base_pkg = bench / "apps" / "base_erp" / "base_erp"
+    custom_pkg = bench / "apps" / "custom_biz" / "custom_biz"
+
+    for dt_name in (
+        "Lead",
+        "Customer",
+        "Opportunity",
+        "Quotation",
+        "Sales Order",
+        "Delivery Note",
+        "Sales Invoice",
+        "Payment Entry",
+        "Material Request",
+        "Request for Quotation",
+        "Supplier Quotation",
+        "Purchase Order",
+        "Purchase Receipt",
+        "Purchase Invoice",
+        "Stock Entry",
+        "Branch",
+        "Cost Center",
+        "Warehouse",
+        "Work Order",
+        "BOM",
+        "Job Card",
+        "Dunning",
+        "POS Invoice",
+        "Bill of Entry",
+    ):
+        slug = dt_name.lower().replace(" ", "_")
+        d = base_pkg / "doctype" / slug
+        d.mkdir(parents=True)
+        (d / f"{slug}.json").write_text(
+            json.dumps(
+                {
+                    "doctype": "DocType",
+                    "name": dt_name,
+                    "module": "ERP",
+                    "fields": [{"fieldname": "naming_series", "fieldtype": "Data"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    (base_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (base_pkg / "hooks.py").write_text('app_name = "base_erp"\n', encoding="utf-8")
+    (base_pkg / "selling.py").write_text(
+        """
+from frappe.model.mapper import get_mapped_doc
+
+def make_opportunity(source_name):
+    return get_mapped_doc("Lead", source_name, {"Lead": {"doctype": "Opportunity"}})
+
+def make_quotation_from_lead(source_name):
+    return get_mapped_doc("Lead", source_name, {"Lead": {"doctype": "Quotation"}})
+
+def make_quotation(source_name):
+    return get_mapped_doc(
+        "Opportunity",
+        source_name,
+        {"Opportunity": {"doctype": "Quotation", "field_map": {"party_name": "party_name"}}},
+    )
+
+def make_sales_order(source_name):
+    return get_mapped_doc(
+        "Quotation",
+        source_name,
+        {"Quotation": {"doctype": "Sales Order", "field_map": {"party_name": "customer"}}},
+    )
+
+def make_delivery_note(source_name):
+    return get_mapped_doc(
+        "Sales Order",
+        source_name,
+        {"Sales Order": {"doctype": "Delivery Note", "field_map": {"customer": "customer"}}},
+    )
+
+def make_sales_invoice(source_name):
+    return get_mapped_doc(
+        "Delivery Note",
+        source_name,
+        {"Delivery Note": {"doctype": "Sales Invoice", "field_map": {"customer": "customer"}}},
+    )
+
+def make_payment(source_name):
+    return get_mapped_doc(
+        "Sales Invoice",
+        source_name,
+        {"Sales Invoice": {"doctype": "Payment Entry", "field_map": {"customer": "party"}}},
+    )
+
+def make_mr(source_name):
+    return get_mapped_doc(
+        "Sales Order", source_name, {"Sales Order": {"doctype": "Material Request"}}
+    )
+
+def make_rfq(source_name):
+    return get_mapped_doc(
+        "Material Request",
+        source_name,
+        {"Material Request": {"doctype": "Request for Quotation"}},
+    )
+
+def make_sq(source_name):
+    return get_mapped_doc(
+        "Request for Quotation",
+        source_name,
+        {"Request for Quotation": {"doctype": "Supplier Quotation"}},
+    )
+
+def make_po(source_name):
+    return get_mapped_doc(
+        "Supplier Quotation",
+        source_name,
+        {"Supplier Quotation": {"doctype": "Purchase Order"}},
+    )
+
+def make_pr(source_name):
+    return get_mapped_doc(
+        "Purchase Order",
+        source_name,
+        {"Purchase Order": {"doctype": "Purchase Receipt"}},
+    )
+
+def make_pi(source_name):
+    return get_mapped_doc(
+        "Purchase Receipt",
+        source_name,
+        {"Purchase Receipt": {"doctype": "Purchase Invoice"}},
+    )
+
+def make_mfg(source_name):
+    return get_mapped_doc("BOM", source_name, {"BOM": {"doctype": "Work Order"}})
+
+def make_jc(source_name):
+    return get_mapped_doc("Work Order", source_name, {"Work Order": {"doctype": "Job Card"}})
+""",
+        encoding="utf-8",
+    )
+
+    for sub in ("api", "custom_methods", "utils", "public/js"):
+        (custom_pkg / sub).mkdir(parents=True)
+    for dt_name in ("Website RFQ", "HD Ticket", "HD Ticket Closure"):
+        slug = dt_name.lower().replace(" ", "_")
+        d = custom_pkg / "doctype" / slug
+        d.mkdir(parents=True)
+        (d / f"{slug}.json").write_text(
+            json.dumps(
+                {
+                    "doctype": "DocType",
+                    "name": dt_name,
+                    "module": "Support",
+                    "fields": [{"fieldname": "subject", "fieldtype": "Data"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    (custom_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (custom_pkg / "hooks.py").write_text(
+        """
+app_name = "custom_biz"
+required_apps = ["base_erp"]
+doctype_js = {"Sales Order": "public/js/sales_order.js"}
+override_whitelisted_methods = {
+    "base_erp.selling.make_opportunity": "custom_biz.api.lead.blocked_lead_opportunity",
+    "base_erp.selling.make_quotation_from_lead": "custom_biz.api.lead.blocked_lead_quotation",
+}
+doc_events = {
+    "Website RFQ": {"after_insert": "custom_biz.custom_methods.hd.on_rfq"},
+    "HD Ticket": {"validate": "custom_biz.custom_methods.hd.on_ticket"},
+    "HD Ticket Closure": {"on_update": "custom_biz.api.hd_closure.on_closure"},
+    "Quotation": {"validate": "custom_biz.custom_methods.sales.on_qt"},
+    "Sales Order": {"on_submit": "custom_biz.custom_methods.sales.on_so"},
+    "Delivery Note": {"on_submit": "custom_biz.custom_methods.sales.on_dn"},
+    "Sales Invoice": {"validate": "custom_biz.custom_methods.sales.on_si"},
+    "Purchase Order": {"on_submit": "custom_biz.custom_methods.buying.on_po"},
+    "Purchase Receipt": {"before_submit": "custom_biz.custom_methods.buying.on_pr"},
+    "Stock Entry": {"validate": "custom_biz.custom_methods.stock.on_se"},
+    "Branch": {"after_insert": "custom_biz.custom_methods.stock.on_branch"},
+}
+""",
+        encoding="utf-8",
+    )
+    (custom_pkg / "public" / "js" / "sales_order.js").write_text(
+        (
+            'frappe.ui.form.on("Sales Order", { refresh(frm) '
+            '{ frm.add_custom_button("Cancel Items", () => {}); } });'
+        ),
+        encoding="utf-8",
+    )
+    (custom_pkg / "api" / "__init__.py").write_text("", encoding="utf-8")
+    (custom_pkg / "api" / "lead.py").write_text(
+        (
+            "import frappe\n"
+            "def blocked_lead_opportunity(source_name):\n"
+            '    frappe.throw("Convert Lead to Customer first")\n'
+            "def blocked_lead_quotation(source_name):\n"
+            '    frappe.throw("Convert Lead to Customer first")\n'
+        ),
+        encoding="utf-8",
+    )
+    (custom_pkg / "api" / "hd_closure.py").write_text(
+        (
+            "import frappe\n"
+            "def on_closure(doc, method=None):\n"
+            '    if doc.workflow_state == "Approved":\n'
+            '        frappe.db.set_value("HD Ticket", doc.ticket, "status", "Closed")\n'
+        ),
+        encoding="utf-8",
+    )
+    (custom_pkg / "utils" / "workflows.py").write_text(
+        """
+WORKFLOWS = [
+    {"doctype": "SO", "document_type": "Sales Order", "states": ["Pending", "Approved"]},
+    {"doctype": "PO", "document_type": "Purchase Order", "states": ["Pending", "Approved"]},
+    {"doctype": "HD", "document_type": "HD Ticket Closure", "states": ["Pending", "Approved"]},
+]
+def setup_workflows():
+    return ("Sales Order", "Purchase Order", "HD Ticket Closure")
+""",
+        encoding="utf-8",
+    )
+    (custom_pkg / "custom_methods" / "__init__.py").write_text("", encoding="utf-8")
+    (custom_pkg / "custom_methods" / "hd.py").write_text(
+        """
+import frappe
+def on_rfq(doc, method=None):
+    t = frappe.new_doc("HD Ticket")
+    t.subject = doc.subject
+    return t
+def on_ticket(doc, method=None):
+    if doc.create_opp:
+        o = frappe.new_doc("Opportunity")
+        o.party_name = doc.customer
+        return o
+""",
+        encoding="utf-8",
+    )
+    (custom_pkg / "custom_methods" / "sales.py").write_text(
+        """
+import frappe
+def on_qt(doc, method=None):
+    if not doc.party_name:
+        frappe.throw("Customer missing")
+def on_so(doc, method=None):
+    if not doc.customer:
+        frappe.throw("Approval required")
+def on_dn(doc, method=None):
+    doc.pod_status = "Pending"
+def on_si(doc, method=None):
+    if not doc.ewaybill:
+        frappe.throw("GST & e-Waybill required; POD proof missing")
+""",
+        encoding="utf-8",
+    )
+    (custom_pkg / "custom_methods" / "buying.py").write_text(
+        """
+import frappe
+def on_po(doc, method=None):
+    if doc.grand_total <= 0:
+        frappe.throw("PO rate exceeds Sales Order lock")
+def on_pr(doc, method=None):
+    if not frappe.db.get_single_value("Buying Settings", "pr_required"):
+        frappe.throw("GRN-First Lock: Purchase Receipt mandatory before Purchase Invoice")
+""",
+        encoding="utf-8",
+    )
+    (custom_pkg / "custom_methods" / "stock.py").write_text(
+        """
+import frappe
+def on_se(doc, method=None):
+    if doc.purpose == "Material Transfer" and not doc.ewaybill:
+        frappe.throw("Inter-branch e-Waybill mandatory above threshold")
+def on_branch(doc, method=None):
+    cc = frappe.new_doc("Cost Center")
+    cc.cost_center_name = doc.branch
+    return cc
+""",
+        encoding="utf-8",
+    )
+    return bench / "apps" / "custom_biz"
+
+
+def test_verified_swimlane_o2c_p2p_gst_and_actor_ownership(tmp_path: Path):
+    from indexer.frappe_deps import resolve_frappe_dependencies
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    custom_app = _make_full_erplike_bench(tmp_path)
+    dep_idx = resolve_frappe_dependencies(custom_app, bench_path=tmp_path / "bench")
+    proc = extract_frappe_process_graph(custom_app, dep_index=dep_idx)
+    assert any(
+        tr.from_node == "Lead" and tr.overridden_by
+        for tr in proc.transitions
+    )
+
+    bf = extract_business_flow(custom_app, dep_index=dep_idx, process_graph=proc)
+    boards = {b.id: b for b in bf.to_swimlane_boards()}
+    o2c = boards["o2c_swimlane"]
+    col_by_dt = {n.doctype: n.col for n in o2c.nodes if n.doctype}
+    assert col_by_dt["Delivery Note"] < col_by_dt["Sales Invoice"] <= col_by_dt["Payment Entry"]
+    assert not any(
+        e.src == "n_hd" and e.dst == "n_lead" for e in o2c.edges
+    )
+
+    p2p = boards["p2p_swimlane"]
+    assert all(n.doctype != "Bill of Entry" for n in p2p.nodes)
+
+    if "gst_swimlane" in boards:
+        gst = boards["gst_swimlane"]
+        assert all(n.doctype != "Bill of Entry" for n in gst.nodes)
+
+    if "status_0" in boards:
+        owner_nodes = [
+            n for n in boards["status_0"].nodes if "Owner" in n.label or "Closure" in n.label
+        ]
+        assert owner_nodes and all(n.lane_id == "SUPPORT" for n in owner_nodes)
+
+
+def test_studio_payload_storyboards_plain_labels_and_noise_cap(tmp_path: Path):
+    from indexer.business_flow_html import build_studio_payload
+    from indexer.frappe_deps import resolve_frappe_dependencies
+    from indexer.frappe_process import extract_frappe_process_graph
+
+    custom_app = _make_full_erplike_bench(tmp_path)
+    dep_idx = resolve_frappe_dependencies(custom_app, bench_path=tmp_path / "bench")
+    proc = extract_frappe_process_graph(custom_app, dep_index=dep_idx)
+    bf = extract_business_flow(custom_app, dep_index=dep_idx, process_graph=proc)
+
+    payload = build_studio_payload(bf)
+    node_ids = {n["id"] for n in payload["nodes"]}
+    assert len(payload["nodes"]) <= 30
+    assert "Dunning" not in node_ids
+    assert "BOM" not in node_ids
+    assert "Job Card" not in node_ids
+    assert "Sales Order" in node_ids
+    assert "Purchase Order" in node_ids
+
+    assert payload["defaultPreset"] == "story_sales"
+    preset_ids = {p["id"] for p in payload["presets"]}
+    assert {"story_sales", "story_buying", "story_ops", "ALL"}.issubset(preset_ids)
+
+    assert all(n.get("plainTitle") for n in payload["nodes"])
+    for n in payload["nodes"]:
+        for f in n.get("fields", []):
+            assert f.get("label")
+    for e in payload["edges"]:
+        assert e.get("plainSf") and e.get("plainTf") and e.get("plainSummary")
+
+    html = bf.to_interactive_html()
+    assert 'id="app-shell" class="theme-light"' in html
+    assert "DEFAULT_PRESET" in html
+
+
+def test_business_flow_unused_functions_markdown_html_and_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from indexer.business_flow_html import build_studio_payload
+    from mcp_server.code_index_server import extract_business_flows
+
+    repo = tmp_path / "py_service"
+    pkg = repo / "svc"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "app.py").write_text(
+        """
+def live_helper(v: int) -> int:
+    return v + 1
+
+def main_handler(x: int) -> int:
+    if x < 0:
+        raise ValueError("bad")
+    return live_helper(x)
+
+def completely_dead_helper(y: int) -> int:
+    a = y * 2
+    return a + 3
+""",
+        encoding="utf-8",
+    )
+
+    bf = extract_business_flow(repo)
+    assert bf.unused_functions
+    dead_syms = {u.symbol: u for u in bf.unused_functions}
+    assert "completely_dead_helper" in dead_syms
+    assert dead_syms["completely_dead_helper"].category == "dead_function"
+    assert "live_helper" not in dead_syms
+
+    summary = bf.to_summary_dict()
+    assert summary["unused_function_count"] >= 1
+    assert summary["dead_function_count"] >= 1
+
+    md = bf.to_full_markdown()
+    assert "### 7C. Unused & Dead Functions (Static Call & Hook Audit)" in md
+    assert "completely_dead_helper" in md
+
+    payload = build_studio_payload(bf)
+    assert any(u["symbol"] == "completely_dead_helper" for u in payload["unusedFunctions"])
+
+    html = bf.to_interactive_html()
+    assert 'id="btn-mode-unused"' in html
+    assert 'id="unused-workspace"' in html
+    assert "renderUnusedWorkspace" in html
+    assert "completely_dead_helper" in html
+
+    monkeypatch.setenv("ASTRAEA_ALLOWED_ROOTS", str(tmp_path))
+    mcp_res = extract_business_flows(str(repo))
+    assert any(u["symbol"] == "completely_dead_helper" for u in mcp_res["unused_functions"])
+
+
+
+
 
